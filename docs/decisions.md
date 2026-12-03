@@ -471,9 +471,27 @@ these caused real regressions (see D-001).
          no output of one is written. A `catch` never turns `OutOfMemory` into
          a missing value, a blank, a 0 or "not found"; a site that cannot
          return the error calls `oom.unrecoverable()`. The interpreter runs on a
-         thread whose 64 MiB stack is reserved up front, so a deep regex
-         backtrack under an address-space limit is this stop, never SIGSEGV.
-  Except: without a handler (unit tests, the wasm build) the error propagates.
+         thread whose 64 MiB stack is reserved up front, so the stack cannot
+         fail to grow under an address-space limit. A regex match that would
+         recurse past 48 MiB of that stack stops its step with an ERROR (the
+         pattern backtracks too deeply), never SIGSEGV.
+  Except: without a handler (unit tests, the wasm build) the error propagates,
+         and there a site that cannot return it (`oom.unrecoverable()`, a
+         `catch unreachable`) panics.
   Why:   a value computed without the memory it needed is a wrong value that
          exits 0; the language gives a program no way to see the failure.
   Check: `zig build oom -Doptimize=ReleaseFast` (tests/oom/oom_test.py, Linux).
+- D-031 A PRX id is valid only in the step whose PRXPARSE gave it.
+  [area: functions] [files: src/prx.zig, src/functions.zig, src/exec.zig]
+  Rule:  a PRX function or CALL routine given a numeric id that no PRXPARSE
+         of the running step gave (never given, an earlier step's, or a number
+         a pattern given as text used up) logs ERROR "Argument 1 to the <F>
+         function is not a valid regular expression id" and stops the step.
+         A missing id or one below 1 still gives a missing result. A step's
+         patterns are freed when it ends; id numbers keep counting across
+         steps, so the numbers PRXPARSE returns are unchanged.
+  Why:   answering "no match" for an id that names nothing is a wrong value
+         at exit 0. Real SAS frees a step's regular expressions at its end; the
+         stopping ERROR is our choice for the use of an invalid id.
+  Check: tests/corpus/prx_id_scope.sas.
+

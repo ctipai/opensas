@@ -484,9 +484,17 @@ const M = struct {
     /// stops (every frame answers null) and `search` returns OutOfMemory: a
     /// failed allocation is never read as "no match".
     oom: bool = false,
+    /// The search's own frame address, and whether a frame went deeper below
+    /// it than `stack_limit` (the match then stops: `PatternTooDeep`).
+    stack_base: usize = 0,
+    too_deep: bool = false,
 
     fn run(self: *M, k: *const K, pos: usize) ?usize {
-        if (self.budget == 0 or self.oom) return null;
+        if (self.budget == 0 or self.oom or self.too_deep) return null;
+        if (self.stack_base -| @frameAddress() > stack_limit) {
+            self.too_deep = true;
+            return null;
+        }
         self.budget -= 1;
         switch (k.*) {
             .done => return pos,
@@ -645,9 +653,10 @@ fn flipCase(ch: u8) u8 {
 
 // ── registry + public API ────────────────────────────────────────────────────
 
-/// Allocation is the one way a PRX call can fail other than its pattern. It
-/// is returned, never read as "no match", 0, a blank or a missing id.
-pub const Error = error{OutOfMemory};
+/// Allocation is one way a PRX call can fail other than its pattern; a match
+/// that would recurse past the engine's stack bound (`stack_limit`) is the
+/// other. Both are returned, never read as "no match", 0, a blank or a missing id.
+pub const Error = error{ OutOfMemory, PatternTooDeep };
 
 pub const Entry = struct {
     id: u32 = 0, // 0 for a pattern given as text to a PRX call (no id: see `literal`)
@@ -680,35 +689,51 @@ pub const Entry = struct {
 
 const Match = struct { s: usize, e: usize, caps: [][2]?usize };
 
+// Pointer stability. A caller gets a `*Entry` and uses it right away, but no
+// entry ever moves while it exists: every entry is allocated on its own (the
+// id list holds pointers), and an entry is freed only by the end of a step,
+// the end of a run, or the eviction of one cached text pattern (below). The
+// PRX entry points also evaluate every argument before they resolve the
+// pattern, so no evaluation can run between resolving an entry and using it.
+
 var g_arena: ?std.heap.ArenaAllocator = null;
 /// PRXPARSE's patterns, in id order (ids ascend, but are not dense: see `literal`).
-var g_entries: std.ArrayList(Entry) = .empty;
+var g_entries: std.ArrayList(*Entry) = .empty;
 /// The last id handed out. A pattern given as text to PRXMATCH and the rest
 /// consumes an id too, as it did when every such call compiled a new entry,
 /// so the ids PRXPARSE returns are the same numbers as before.
 var g_next_id: u32 = 0;
 
 /// Patterns given as text (`prxmatch('/re/', s)`), compiled once per distinct
-/// text in their own arena. At `lit_max` texts the cache is dropped whole and
-/// refilled, which bounds a step that builds a new pattern text on every row.
-var g_lit_arena: ?std.heap.ArenaAllocator = null;
-var g_lit: std.StringHashMapUnmanaged(*Entry) = .empty;
+/// text. Each has its own arena, so it can be freed alone: when `lit_max`
+/// texts are cached, a new text evicts the one used longest ago.
+const LitSlot = struct {
+    arena: std.heap.ArenaAllocator,
+    entry: Entry,
+    key: []const u8,
+    last_use: u64,
+};
+var g_lit: std.StringHashMapUnmanaged(*LitSlot) = .empty;
+var g_lit_tick: u64 = 0;
 const lit_max = 256;
+
+/// The deepest a match may recurse, in bytes of stack below the search's own
+/// frame. Past it the match stops with `PatternTooDeep`, an ERROR, never
+/// SIGSEGV. The CLI runs the interpreter on a 64 MiB stack and sets 48 MiB;
+/// the default suits the 8 MiB main thread of the unit tests.
+pub var stack_limit: usize = 2 << 20;
 
 /// Drop the compiled-pattern registry from a prior run (taste #12) — entries
 /// live in this module's arena; a stale id must not match in the next run.
 pub fn resetPerRun() void {
-    if (g_arena) |*ar| ar.deinit();
-    g_arena = null;
-    g_entries = .empty;
+    endStep();
     g_next_id = 0;
-    dropLiterals();
 }
 
 /// The end of a step: its compiled patterns are freed, as SAS frees a step's
 /// PRXPARSE ids when the step ends. Ids keep counting up, so an id number a
-/// later step is given is the one it was given before; an earlier step's id
-/// now answers as an id no pattern has.
+/// later step is given is the one it was given before. A later use of an
+/// earlier step's id is an unknown id: the caller reports an ERROR.
 pub fn endStep() void {
     if (g_arena) |*ar| ar.deinit();
     g_arena = null;
@@ -717,9 +742,27 @@ pub fn endStep() void {
 }
 
 fn dropLiterals() void {
-    if (g_lit_arena) |*ar| ar.deinit();
-    g_lit_arena = null;
+    var it = g_lit.valueIterator();
+    while (it.next()) |slot| freeSlot(slot.*);
+    g_lit.deinit(g_backing);
     g_lit = .empty;
+}
+
+fn freeSlot(slot: *LitSlot) void {
+    slot.arena.deinit();
+    g_backing.destroy(slot);
+}
+
+/// Evict the cached text pattern used longest ago.
+fn evictOne() void {
+    var oldest: ?*LitSlot = null;
+    var it = g_lit.valueIterator();
+    while (it.next()) |slot| {
+        if (oldest == null or slot.*.last_use < oldest.?.last_use) oldest = slot.*;
+    }
+    const victim = oldest orelse return;
+    _ = g_lit.remove(victim.key);
+    freeSlot(victim);
 }
 
 /// The registry's backing allocator; a test swaps in a failing one.
@@ -730,21 +773,18 @@ fn arena() std.mem.Allocator {
     return g_arena.?.allocator();
 }
 
-fn litArena() std.mem.Allocator {
-    if (g_lit_arena == null) g_lit_arena = std.heap.ArenaAllocator.init(g_backing);
-    return g_lit_arena.?.allocator();
-}
-
 /// Compile a SAS PRX pattern (`/re/flags`, `s/re/repl/flags`, or a bare `re`) and
 /// register it; returns the 1-based id, or null on a compile error — LOUDLY
 /// (GAP-prxinvalidnote): an invalid pattern logs ERROR, an unimplemented
 /// construct logs UNSUPPORTED and marks the opensas gap (exit 2, D-009).
 pub fn parse(pattern: []const u8) Error!?u32 {
     const a = arena();
-    var e = (try compile(a, pattern)) orelse return null;
+    const e = try a.create(Entry);
+    e.* = (try compile(a, pattern)) orelse return null;
+    try g_entries.ensureUnusedCapacity(a, 1);
     g_next_id += 1;
     e.id = g_next_id;
-    try g_entries.append(a, e);
+    g_entries.appendAssumeCapacity(e);
     return e.id;
 }
 
@@ -753,41 +793,54 @@ pub fn parse(pattern: []const u8) Error!?u32 {
 /// every call sees what a fresh compile gave (no earlier match, not freed).
 /// Null on a compile error, logged LOUD on every call as before.
 pub fn literal(pattern: []const u8) Error!?*Entry {
-    if (g_lit.get(pattern)) |e| {
+    g_lit_tick += 1;
+    if (g_lit.get(pattern)) |slot| {
         g_next_id += 1;
-        e.clearMatch();
-        e.freed = false;
-        return e;
+        slot.last_use = g_lit_tick;
+        slot.entry.clearMatch();
+        slot.entry.freed = false;
+        return &slot.entry;
     }
-    if (g_lit.count() >= lit_max) dropLiterals();
-    const a = litArena();
-    const e = try a.create(Entry);
-    e.* = (try compile(a, pattern)) orelse return null;
+    if (g_lit.count() >= lit_max) evictOne();
+    try g_lit.ensureUnusedCapacity(g_backing, 1);
+    const slot = try g_backing.create(LitSlot);
+    slot.arena = std.heap.ArenaAllocator.init(g_backing);
+    errdefer freeSlot(slot);
+    const a = slot.arena.allocator();
+    slot.entry = (try compile(a, pattern)) orelse {
+        freeSlot(slot);
+        return null;
+    };
+    slot.key = try a.dupe(u8, pattern);
+    slot.last_use = g_lit_tick;
     g_next_id += 1;
-    try g_lit.put(a, try a.dupe(u8, pattern), e);
+    g_lit.putAssumeCapacity(slot.key, slot);
+    return &slot.entry;
+}
+
+/// The same text pattern again, for a CALL routine that resolved it when its
+/// first argument was evaluated (using up the id number then, as SAS reads
+/// arguments left to right) and resolves it again after its other arguments,
+/// some of which may have evicted it. Uses no id number; starts fresh.
+pub fn literalAgain(pattern: []const u8) Error!?*Entry {
+    const before = g_next_id;
+    const e = try literal(pattern);
+    g_next_id = before;
     return e;
 }
 
-/// The pattern PRXPARSE registered under `id`, or null.
-pub fn byId(id: u32) ?*Entry {
+/// The pattern PRXPARSE registered under `id` in this step, or null: an id no
+/// pattern has, one a pattern given as text used up, or an earlier step's.
+pub fn lookup(id: u32) ?*Entry {
     const items = g_entries.items;
     var lo: usize = 0;
     var hi: usize = items.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (items[mid].id == id) return &items[mid];
+        if (items[mid].id == id) return items[mid];
         if (items[mid].id < id) lo = mid + 1 else hi = mid;
     }
     return null;
-}
-
-/// What an id no pattern has answers: no match, no captures, the source
-/// unchanged — the answers an unknown id always gave. Freed, so it never records.
-var none_entry: Entry = .{ .prog = .{ .alts = &.{} }, .ncap = 0, .freed = true, .a = undefined, .scratch = &.{}, .caps_buf = &.{} };
-
-/// The entry for a numeric PRX handle: PRXPARSE's pattern, or `none_entry`.
-pub fn lookup(id: u32) *Entry {
-    return byId(id) orelse &none_entry;
 }
 
 fn compile(a: std.mem.Allocator, pattern: []const u8) Error!?Entry {
@@ -915,12 +968,13 @@ fn search(e: *Entry, text: []const u8, from: usize) Error!?Match {
     var s = from;
     while (s <= text.len) : (s += 1) {
         @memset(caps, .{ null, null });
-        var m = M{ .a = e.a, .text = text, .ic = e.ic, .dotall = e.dotall, .multiline = e.multiline, .caps = caps };
+        var m = M{ .a = e.a, .text = text, .ic = e.ic, .dotall = e.dotall, .multiline = e.multiline, .caps = caps, .stack_base = @frameAddress() };
         for (e.prog.alts) |alt| {
             var doneK: K = .done;
             var seqK = K{ .seq = .{ .terms = alt, .i = 0, .next = &doneK } };
             const hit = m.run(&seqK, s);
             if (m.oom) return error.OutOfMemory;
+            if (m.too_deep) return error.PatternTooDeep;
             if (hit) |end| {
                 caps[0] = .{ s, end };
                 return .{ .s = s, .e = end, .caps = caps };
@@ -1018,7 +1072,7 @@ pub fn free(e: *Entry) void {
 /// A literal PRXPARSE call site returns the same id on later executions. After
 /// PRXFREE, SAS makes that id usable again when the call site runs once more.
 pub fn reuse(id: u32) void {
-    if (byId(id)) |e| if (e.freed) {
+    if (lookup(id)) |e| if (e.freed) {
         e.freed = false;
         e.clearMatch();
     };
@@ -1080,7 +1134,7 @@ const t = std.testing;
 // is a test failure, not a value.
 fn tp(pattern: []const u8) ?*Entry {
     const id = (parse(pattern) catch unreachable) orelse return null;
-    return byId(id);
+    return lookup(id);
 }
 fn tm(e: *Entry, src: []const u8) usize {
     return matchId(e, src) catch unreachable;
@@ -1364,7 +1418,7 @@ test "a failed allocation in any PRX call is an error, never a value" {
         }
         const got = run: {
             const id = (parse("/(\\d\\d)\\/([A-Z]{3})\\/(\\d{4})/") catch break :run null) orelse return error.TestUnexpectedNull;
-            const rx = byId(id).?;
+            const rx = lookup(id).?;
             const pos = matchId(rx, src) catch break :run null;
             const d = posn(rx, 1);
             const lit = (literal("s/(\\d\\d)\\/([A-Z]{3})\\/(?!x)(\\d{4})/$3-$2-$1/") catch break :run null) orelse return error.TestUnexpectedNull;
@@ -1397,9 +1451,10 @@ test "a pattern given as text is compiled once and starts each call fresh" {
     // Each call still uses an id number, so PRXPARSE's ids do not move.
     try t.expectEqual(@as(?u32, 3), try parse("/z/"));
     // A matched entry's buffers are reused: a second match costs no memory.
-    const used = g_lit_arena.?.queryCapacity();
+    const slot = g_lit.get("/(b)/").?;
+    const used = slot.arena.queryCapacity();
     for (0..1000) |_| _ = try matchId(a, "zzzzbzz");
-    try t.expectEqual(used, g_lit_arena.?.queryCapacity());
+    try t.expectEqual(used, slot.arena.queryCapacity());
 }
 
 test "a step's end frees its patterns and keeps the id count" {
@@ -1407,10 +1462,66 @@ test "a step's end frees its patterns and keeps the id count" {
     defer resetPerRun();
     const id = (try parse("/a/")).?;
     _ = (try literal("/b/")).?;
-    try t.expectEqual(@as(usize, 1), try matchId(lookup(id), "a"));
+    try t.expectEqual(@as(usize, 1), try matchId(lookup(id).?, "a"));
     endStep();
-    try t.expect(g_arena == null and g_lit_arena == null);
-    try t.expectEqual(@as(usize, 0), try matchId(lookup(id), "a"));
+    try t.expect(g_arena == null and g_lit.count() == 0);
+    // The earlier step's id is unknown now: the caller reports an ERROR.
+    try t.expect(lookup(id) == null);
     try t.expectEqual(@as(?u32, 3), try parse("/c/"));
+    // An id a pattern given as text used up is no PRXPARSE id either.
+    _ = (try literal("/d/")).?;
+    try t.expect(lookup(4) == null);
+}
+
+test "an entry never moves or dies while it exists" {
+    resetPerRun();
+    defer resetPerRun();
+    const id = (try parse("/(q)(\\d)/")).?;
+    const e = lookup(id).?;
+    try t.expectEqual(@as(usize, 3), try matchId(e, "abq7"));
+    // Many more PRXPARSE ids: the list grows, the entry stays where it was.
+    var buf: [32]u8 = undefined;
+    for (0..2000) |i| _ = (try parse(try std.fmt.bufPrint(&buf, "/x{d}/", .{i}))).?;
+    try t.expect(lookup(id).? == e);
+    try t.expectEqualStrings("7", posn(e, 2));
+    // A text pattern in use is the newest; a flood of new texts evicts others.
+    const keep = (try literal("/(k)/")).?;
+    for (0..3 * lit_max) |i| {
+        _ = (try literal(try std.fmt.bufPrint(&buf, "/t{d}/", .{i}))).?;
+        try t.expect((try literal("/(k)/")).? == keep); // used every time: never evicted
+        try t.expect(g_lit.count() <= lit_max);
+    }
+    try t.expectEqual(@as(usize, lit_max), g_lit.count());
+    try t.expectEqual(@as(usize, 2), try matchId(keep, "akz"));
+}
+
+test "each pattern keeps its own last match" {
+    resetPerRun();
+    defer resetPerRun();
+    const a = lookup((try parse("/(b)/")).?).?;
+    const b = lookup((try parse("/(y)/")).?).?;
+    try t.expectEqual(@as(usize, 2), try matchId(a, "abc"));
+    // At another place than a's match, so a shared buffer would show.
+    try t.expectEqual(@as(usize, 3), try matchId(b, "xxy"));
+    try t.expectEqualStrings("b", posn(a, 1));
+    try t.expectEqualStrings("y", posn(b, 1));
+    // A search that finds nothing leaves the last match as it was.
+    try t.expectEqual(@as(usize, 0), try matchId(a, "zzz"));
+    try t.expectEqualStrings("b", posn(a, 1));
+}
+
+test "a match that would recurse past the stack bound is PatternTooDeep" {
+    resetPerRun();
+    defer resetPerRun();
+    const text = try t.allocator.alloc(u8, 30_000);
+    defer t.allocator.free(text);
+    @memset(text, 'a');
+    for ([_][]const u8{ "/(a*)*b/", "/^(a|b)*c/" }) |pat| {
+        const e = lookup((try parse(pat)).?).?;
+        try t.expectError(error.PatternTooDeep, matchId(e, text));
+    }
+    // A shallow match is untouched by the bound.
+    const e = lookup((try parse("/^(a|b)*c/")).?).?;
+    try t.expectEqual(@as(usize, 1), try matchId(e, "ababc"));
 }
 

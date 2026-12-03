@@ -47,8 +47,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var threaded: std.Io.Threaded = .init(sas.oom.general, .{ .argv0 = .init(init.args), .environ = init.environ });
     const io = threaded.io();
     g_live_io = io;
-    var environ_map = try std.process.Environ.createMap(init.environ, sas.oom.general);
-    const args = try init.args.toSlice(a);
+    var environ_map = std.process.Environ.createMap(init.environ, sas.oom.general) catch |e| switch (e) {
+        error.OutOfMemory => outOfMemory(),
+        else => return e,
+    };
+    const args = init.args.toSlice(a) catch outOfMemory();
+    // A match may recurse through most of the interpreter's stack; the rest
+    // is left for the interpreter's own frames around it.
+    sas.functions.setRegexStackLimit(run_stack - (16 << 20));
 
     var rc: u8 = 0;
     const th = std.Thread.spawn(.{ .stack_size = run_stack, .allocator = a }, runMain, .{ a, io, args, &environ_map, &rc }) catch |e| switch (e) {
@@ -135,8 +141,10 @@ fn cliMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map
     sas.macro.setAutocallDir(sasautos);
 
     const src = Io.Dir.cwd().readFileAlloc(io, file.?, a, max_file) catch |e| {
+        if (e == error.OutOfMemory) outOfMemory();
+        // No program ran: a missing or unreadable file is the caller's error (1).
         std.debug.print("sas: cannot read {s} ({t})\n", .{ file.?, e });
-        return 0;
+        return 1;
     };
 
     var diags = sas.diag.Diagnostics.init(a);
@@ -4979,12 +4987,18 @@ test "QL-D2: prx/dsfns/hashing globals reset per run — stale handles die, not 
             "data _null_; p=prxparse('/abc/'); d=open('work.x'); h=hashing_init('MD5'); put p= d= h=; run;", null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "p=1 d=1 h=1") != null); // handles live in run 1
     // Run 2 (same process): every stale handle-1 must be dead. Without the
-    // per-run reset, prxmatch=1 (stale pattern matches), fetch=0 (reads run 1's
-    // freed Library), hashing_term=hex digest.
+    // per-run reset, fetch=0 (reads run 1's freed Library), hashing_term=hex
+    // digest, and prxmatch=1 (stale pattern matches).
     out.clearRetainingCapacity();
     try interpret(a, &out, &diags,
-        "data _null_; m=prxmatch(1,'abc'); f=fetch(1); t=hashing_term(1); put m= f= t=; run;", null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "m=0 f=-1 t=.") != null);
+        "data _null_; f=fetch(1); t=hashing_term(1); put f= t=; run;", null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "f=-1 t=.") != null);
+    // A stale PRX id is an id no pattern has: an ERROR that stops the step.
+    out.clearRetainingCapacity();
+    var d2 = sas.diag.Diagnostics.init(a);
+    try interpret(a, &out, &d2, "data _null_; m=prxmatch(1,'abc'); put m=; run;", null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "m=") == null);
+    try std.testing.expect(d2.hasErrors());
 }
 
 test "BUG-barepctundef: undefined bare %word warns+drops, no LexError halts the pipeline" {

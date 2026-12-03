@@ -489,29 +489,33 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
     // ── PRX (Perl regex): PRXPARSE compiles → id; the rest take an id or a literal
     if (eqi(name, "prxparse")) {
         if (args.len != 1) return badArity(ev, name, "1", args.len);
-        return if (try prx.parse(try toStr(ev, args[0]))) |id| .{ .num = @floatFromInt(id) } else Value.missing;
+        const id = prx.parse(try toStr(ev, args[0])) catch |e| return prxFail(ev, name, e);
+        return if (id) |n| .{ .num = @floatFromInt(n) } else Value.missing;
     }
     if (eqi(name, "prxmatch")) {
         if (args.len != 2) return badArity(ev, name, "2", args.len);
-        const rx = (try prxId(args[0])) orelse return Value.missing;
-        return .{ .num = @floatFromInt(try prx.matchId(rx, try toStr(ev, args[1]))) };
+        const src = try toStr(ev, args[1]);
+        const rx = (try prxId(ev, name, args[0])) orelse return Value.missing;
+        return .{ .num = @floatFromInt(prx.matchId(rx, src) catch |e| return prxFail(ev, name, e)) };
     }
     if (eqi(name, "prxchange")) {
         if (args.len != 3) return badArity(ev, name, "3", args.len);
-        const rx = (try prxId(args[0])) orelse return Value.missing;
         const times: i64 = @intFromFloat(@trunc(toNum(args[1])));
-        return .{ .str = try prx.change(ev.arena, rx, times, try toStr(ev, args[2])) };
+        const src = try toStr(ev, args[2]);
+        const rx = (try prxId(ev, name, args[0])) orelse return Value.missing;
+        return .{ .str = prx.change(ev.arena, rx, times, src) catch |e| return prxFail(ev, name, e) };
     }
     if (eqi(name, "prxposn")) {
         if (args.len < 2 or args.len > 3) return badArity(ev, name, "2 or 3", args.len);
-        const rx = (try prxId(args[0])) orelse return Value.missing;
         const n: usize = @intFromFloat(@trunc(toNum(args[1])));
-        if (args.len == 3) _ = try prx.matchId(rx, try toStr(ev, args[2])); // populate from this source
+        const src: ?[]const u8 = if (args.len == 3) try toStr(ev, args[2]) else null;
+        const rx = (try prxId(ev, name, args[0])) orelse return Value.missing;
+        if (src) |sv| _ = prx.matchId(rx, sv) catch |e| return prxFail(ev, name, e); // populate from this source
         return .{ .str = try ev.arena.dupe(u8, prx.posn(rx, n)) };
     }
     if (eqi(name, "prxparen")) {
         if (args.len != 1) return badArity(ev, name, "1", args.len);
-        const rx = (try prxId(args[0])) orelse return Value.missing;
+        const rx = (try prxId(ev, name, args[0])) orelse return Value.missing;
         return .{ .num = @floatFromInt(prx.paren(rx)) };
     }
 
@@ -3989,15 +3993,47 @@ pub fn badArity(ev: *eval.Evaluator, name: []const u8, expected: []const u8, got
     return e;
 }
 
-/// A PRX regex handle: a numeric id from PRXPARSE, or a literal pattern compiled
-/// on first use (prx.literal). Null when the id is missing or below 1, or a
-/// string pattern fails to compile; an id no pattern has is prx.lookup's
-/// empty entry. A failed allocation is an error, never a null.
-fn prxId(v: Value) prx.Error!?*prx.Entry {
+/// Resolve a PRX function's pattern argument, after every other argument has
+/// been read: a number is a PRXPARSE id of this step, a string is compiled on
+/// first use (prx.literal). Null for a missing id or one below 1 (the result is
+/// missing, as before). An id no pattern of this step has (never given, used up
+/// by a pattern given as text, or an earlier step's) is an ERROR that stops the
+/// step: answering "no match" for it would be a wrong value at exit 0.
+pub fn prxId(ev: *eval.Evaluator, name: []const u8, v: Value) eval.Error!?*prx.Entry {
     return switch (v) {
-        .num => |x| if (isMiss(x) or x < 1) null else prx.lookup(@intFromFloat(@trunc(x))),
-        .str => |s| try prx.literal(s),
+        .num => |x| if (isMiss(x) or x < 1) null else prx.lookup(@intFromFloat(@min(@trunc(x), 4294967295.0))) orelse {
+            var ub: [32]u8 = undefined;
+            const e = ev.diags.fail(error.ExecError, 0, "Argument 1 to the {s} function is not a valid regular expression id: {d}.", .{ upperName(&ub, name), x });
+            ev.setError() catch {};
+            return e;
+        },
+        .str => |s| prx.literal(s) catch |e| return prxFail(ev, name, e),
     };
+}
+
+/// A PRX failure that is not a value: OutOfMemory goes on as itself; a match
+/// past the engine's stack bound is an ERROR that stops the step.
+pub fn prxFail(ev: *eval.Evaluator, name: []const u8, e: prx.Error) eval.Error {
+    switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooDeep => {
+            var ub: [32]u8 = undefined;
+            const r = ev.diags.fail(error.ExecError, 0, "The {s} regular expression backtracks too deeply: the match needs more stack than opensas allows.", .{upperName(&ub, name)});
+            ev.setError() catch {};
+            return r;
+        },
+    }
+}
+
+fn upperName(buf: *[32]u8, name: []const u8) []const u8 {
+    const n = @min(name.len, buf.len);
+    return std.ascii.upperString(buf[0..n], name[0..n]);
+}
+
+/// How deep (bytes of stack) a PRX match may recurse; the CLI sets it from the
+/// interpreter thread's stack size.
+pub fn setRegexStackLimit(bytes: usize) void {
+    prx.stack_limit = bytes;
 }
 
 // ── date/time internals ──────────────────────────────────────────────────────

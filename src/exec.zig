@@ -5594,13 +5594,22 @@ pub const Executor = struct {
         if (c.args[0] == .variable) try self.pdv.set(c.args[0].variable, .{ .num = @floatFromInt(st) });
     }
 
-    /// Resolve a PRX argument to a compiled pattern: a number is the id
-    /// (prx.lookup), a string is compiled on first use (prx.literal). A failed
-    /// allocation is an error, never a skipped call.
-    fn prxIdOf(v: Value) prx.Error!?*prx.Entry {
+    /// Resolve a CALL PRX routine's pattern argument, by the PRX functions'
+    /// rules (fns.prxId). A routine resolves it twice: when the argument is
+    /// evaluated (`prxFirst`: SAS reads arguments left to right, so an invalid
+    /// pattern or id stops before the later arguments run, and a text pattern
+    /// uses up its id number before a PRXPARSE in a later argument), and again
+    /// after every other argument (`prxIdOf`), whose result is the one used.
+    /// No pointer into the registry is held across an evaluation, which can
+    /// add patterns or evict a text pattern.
+    fn prxFirst(self: *Executor, name: []const u8, v: Value) Error!bool {
+        return (try fns.prxId(self.ev, name, v)) != null;
+    }
+
+    fn prxIdOf(self: *Executor, name: []const u8, v: Value) Error!?*prx.Entry {
         return switch (v) {
-            .num => |x| if (!(x >= 1)) null else prx.lookup(@intFromFloat(@trunc(x))),
-            .str => |str| try prx.literal(str),
+            .num => fns.prxId(self.ev, name, v),
+            .str => |str| prx.literalAgain(str) catch |e| return fns.prxFail(self.ev, name, e),
         };
     }
 
@@ -5608,10 +5617,12 @@ pub const Executor = struct {
     /// 3-arg form edits `source` in place; 4+-arg writes the result into `result`.
     fn callPrxchange(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const rx = (try prxIdOf(try self.ev.eval(&c.args[0]))) orelse return;
+        const rv = try self.ev.eval(&c.args[0]);
+        if (!try self.prxFirst(c.name, rv)) return;
         const times: i64 = @intFromFloat(@trunc(toF64(try self.ev.eval(&c.args[1]))));
         const src = try self.callArgStr(c.args[2]);
-        const out = try prx.change(self.arena, rx, times, src);
+        const rx = (try self.prxIdOf(c.name, rv)) orelse return;
+        const out = prx.change(self.arena, rx, times, src) catch |e| return fns.prxFail(self.ev, c.name, e);
         const dst = if (c.args.len >= 4) c.args[3] else c.args[2];
         if (dst == .variable) try self.pdv.set(dst.variable, .{ .str = out });
         if (c.args.len >= 5 and c.args[4] == .variable)
@@ -5622,13 +5633,15 @@ pub const Executor = struct {
     /// source[start..stop] → position/length (0/0 if none); `start` advances past it.
     fn callPrxnext(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 6) return;
-        const rx = (try prxIdOf(try self.ev.eval(&c.args[0]))) orelse return;
+        const rv = try self.ev.eval(&c.args[0]);
+        if (!try self.prxFirst(c.name, rv)) return;
         const sv = toF64(try self.ev.eval(&c.args[1]));
         const start: usize = if (sv < 1) 1 else @intFromFloat(@trunc(sv));
         const tv = toF64(try self.ev.eval(&c.args[2]));
         const stop: usize = if (tv < 0) 0 else @intFromFloat(@trunc(tv));
         const src = try self.callArgStr(c.args[3]);
-        const sp = try prx.next(rx, src, start, stop);
+        const rx = (try self.prxIdOf(c.name, rv)) orelse return;
+        const sp = prx.next(rx, src, start, stop) catch |e| return fns.prxFail(self.ev, c.name, e);
         if (c.args[4] == .variable) try self.pdv.set(c.args[4].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args[5] == .variable) try self.pdv.set(c.args[5].variable, .{ .num = @floatFromInt(sp.len) });
         if (c.args[1] == .variable) {
@@ -5641,9 +5654,11 @@ pub const Executor = struct {
     /// from the last match (0/0 if it didn't match).
     fn callPrxposn(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const rx = (try prxIdOf(try self.ev.eval(&c.args[0]))) orelse return;
+        const rv = try self.ev.eval(&c.args[0]);
+        if (!try self.prxFirst(c.name, rv)) return;
         const nv = toF64(try self.ev.eval(&c.args[1]));
         const n: usize = if (nv < 0) 0 else @intFromFloat(@trunc(nv));
+        const rx = (try self.prxIdOf(c.name, rv)) orelse return;
         const sp = prx.posnSpan(rx, n);
         if (c.args[2] == .variable) try self.pdv.set(c.args[2].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args.len >= 4 and c.args[3] == .variable)
@@ -5654,9 +5669,11 @@ pub const Executor = struct {
     /// → 1-based position (0 if none) and length.
     fn callPrxsubstr(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const rx = (try prxIdOf(try self.ev.eval(&c.args[0]))) orelse return;
+        const rv = try self.ev.eval(&c.args[0]);
+        if (!try self.prxFirst(c.name, rv)) return;
         const src = try self.callArgStr(c.args[1]);
-        const sp = try prx.substr(rx, src);
+        const rx = (try self.prxIdOf(c.name, rv)) orelse return;
+        const sp = prx.substr(rx, src) catch |e| return fns.prxFail(self.ev, c.name, e);
         if (c.args[2] == .variable) try self.pdv.set(c.args[2].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args.len >= 4 and c.args[3] == .variable)
             try self.pdv.set(c.args[3].variable, .{ .num = @floatFromInt(sp.len) });
@@ -5665,7 +5682,7 @@ pub const Executor = struct {
     /// CALL PRXFREE(rx): release the compiled pattern and set the id variable missing.
     fn callPrxfree(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 1) return;
-        if (try prxIdOf(try self.ev.eval(&c.args[0]))) |rx| prx.free(rx);
+        if (try self.prxIdOf(c.name, try self.ev.eval(&c.args[0]))) |rx| prx.free(rx);
         if (c.args[0] == .variable) try self.pdv.set(c.args[0].variable, Value.missing);
     }
 
