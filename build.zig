@@ -251,6 +251,20 @@ pub fn build(b: *std.Build) void {
     const oom_step = b.step("oom", "Run the out-of-memory tests (Linux, python3)");
     oom_step.dependOn(&run_oom.step);
 
+    // `--log <file>`: the run's whole log lands in one file and nothing on the
+    // two streams. The %PUT line is written when it runs and the PUT output
+    // when the run ends, so the file holds them in that order. On `corpus`,
+    // which already builds the CLI.
+    const run_log = b.addRunArtifact(exe);
+    run_log.addArg("--log");
+    const log_file = run_log.addOutputFileArg("log_option.log");
+    run_log.addFileArg(b.path("tests/cli/log_option.sas"));
+    run_log.expectExitCode(0);
+    run_log.expectStdOutEqual("");
+    run_log.expectStdErrEqual("");
+    const check_log = b.addCheckFile(log_file, .{ .expected_exact = "NOTE: made-up note\nmade-up line\n" });
+    corpus_step.dependOn(&check_log.step);
+
     // Hermetic merge gate as ONE build graph. `zig build test && corpus &&
     // programs` pays an extra opensas compile after test (test binaries ≠
     // CLI exe). One step shares the exe across corpus/programs and overlaps
