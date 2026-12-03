@@ -462,3 +462,18 @@ these caused real regressions (see D-001).
   extract shared numerical/modeling helpers as needed. Create files as features
   land, not as empty placeholders.
   Why: keep procedures maintainable while sharing algorithms.
+- D-030 A failed allocation ends the run: one line `ERROR: OutOfMemory`, exit 2.
+  [area: runtime] [files: src/oom.zig, src/main.zig]
+  Rule:  every allocator comes from `src/oom.zig`, which wraps its backing
+         allocator so a failed allocation calls the CLI's handler at once: it
+         prints the output and diagnostics so far, then `ERROR: OutOfMemory`
+         last, and exits 2 (an opensas limit, D-009). No later step runs and
+         no output of one is written. A `catch` never turns `OutOfMemory` into
+         a missing value, a blank, a 0 or "not found"; a site that cannot
+         return the error calls `oom.unrecoverable()`. The interpreter runs on a
+         thread whose 64 MiB stack is reserved up front, so a deep regex
+         backtrack under an address-space limit is this stop, never SIGSEGV.
+  Except: without a handler (unit tests, the wasm build) the error propagates.
+  Why:   a value computed without the memory it needed is a wrong value that
+         exits 0; the language gives a program no way to see the failure.
+  Check: `zig build oom -Doptimize=ReleaseFast` (tests/oom/oom_test.py, Linux).

@@ -247,7 +247,7 @@ fn lexString(arena: std.mem.Allocator, out: *std.ArrayList(Token), src: []const 
             try emit(arena, out, .name, body, line);
             return e;
         } else if (eqi(suffix, "x")) {
-            if (eval.hexConst(arena, body)) |bytes| {
+            if (try eval.hexConst(arena, body)) |bytes| {
                 try emit(arena, out, .string, bytes, line);
                 return e;
             }

@@ -25,6 +25,7 @@ const std = @import("std");
 const Io = std.Io;
 const ast = @import("ast.zig");
 const diag = @import("diag.zig");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const Value = @import("value.zig").Value;
 const pdv_mod = @import("pdv.zig");
 const Pdv = pdv_mod.Pdv;
@@ -1211,8 +1212,8 @@ pub const Executor = struct {
         // scratch (double buffer — nothing accumulates), lag/RNG state lives in
         // ev.state_arena, hash entries dupe into the run arena at add/replace.
         var scratch: [2]std.heap.ArenaAllocator = .{
-            std.heap.ArenaAllocator.init(std.heap.page_allocator),
-            std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            std.heap.ArenaAllocator.init(oom.page),
+            std.heap.ArenaAllocator.init(oom.page),
         };
         defer for (&scratch) |*s| s.deinit();
         var cur: usize = 0;
@@ -5577,12 +5578,13 @@ pub const Executor = struct {
         if (c.args[0] == .variable) try self.pdv.set(c.args[0].variable, .{ .num = @floatFromInt(st) });
     }
 
-    /// Resolve a PRX argument to a compiled pattern id: a number is the id, a
-    /// string is compiled on the spot.
-    fn prxIdOf(v: Value) ?u32 {
+    /// Resolve a PRX argument to a compiled pattern: a number is the id
+    /// (prx.lookup), a string is compiled on first use (prx.literal). A failed
+    /// allocation is an error, never a skipped call.
+    fn prxIdOf(v: Value) prx.Error!?*prx.Entry {
         return switch (v) {
-            .num => |x| if (!(x >= 1)) null else @intFromFloat(@trunc(x)),
-            .str => |str| prx.parse(str),
+            .num => |x| if (!(x >= 1)) null else prx.lookup(@intFromFloat(@trunc(x))),
+            .str => |str| try prx.literal(str),
         };
     }
 
@@ -5590,10 +5592,10 @@ pub const Executor = struct {
     /// 3-arg form edits `source` in place; 4+-arg writes the result into `result`.
     fn callPrxchange(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
+        const rx = (try prxIdOf(try self.ev.eval(&c.args[0]))) orelse return;
         const times: i64 = @intFromFloat(@trunc(toF64(try self.ev.eval(&c.args[1]))));
         const src = try self.callArgStr(c.args[2]);
-        const out = prx.change(self.arena, id, times, src) catch return;
+        const out = try prx.change(self.arena, rx, times, src);
         const dst = if (c.args.len >= 4) c.args[3] else c.args[2];
         if (dst == .variable) try self.pdv.set(dst.variable, .{ .str = out });
         if (c.args.len >= 5 and c.args[4] == .variable)
@@ -5604,13 +5606,13 @@ pub const Executor = struct {
     /// source[start..stop] → position/length (0/0 if none); `start` advances past it.
     fn callPrxnext(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 6) return;
-        const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
+        const rx = (try prxIdOf(try self.ev.eval(&c.args[0]))) orelse return;
         const sv = toF64(try self.ev.eval(&c.args[1]));
         const start: usize = if (sv < 1) 1 else @intFromFloat(@trunc(sv));
         const tv = toF64(try self.ev.eval(&c.args[2]));
         const stop: usize = if (tv < 0) 0 else @intFromFloat(@trunc(tv));
         const src = try self.callArgStr(c.args[3]);
-        const sp = prx.next(id, src, start, stop);
+        const sp = try prx.next(rx, src, start, stop);
         if (c.args[4] == .variable) try self.pdv.set(c.args[4].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args[5] == .variable) try self.pdv.set(c.args[5].variable, .{ .num = @floatFromInt(sp.len) });
         if (c.args[1] == .variable) {
@@ -5623,10 +5625,10 @@ pub const Executor = struct {
     /// from the last match (0/0 if it didn't match).
     fn callPrxposn(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
+        const rx = (try prxIdOf(try self.ev.eval(&c.args[0]))) orelse return;
         const nv = toF64(try self.ev.eval(&c.args[1]));
         const n: usize = if (nv < 0) 0 else @intFromFloat(@trunc(nv));
-        const sp = prx.posnSpan(id, n);
+        const sp = prx.posnSpan(rx, n);
         if (c.args[2] == .variable) try self.pdv.set(c.args[2].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args.len >= 4 and c.args[3] == .variable)
             try self.pdv.set(c.args[3].variable, .{ .num = @floatFromInt(sp.len) });
@@ -5636,9 +5638,9 @@ pub const Executor = struct {
     /// → 1-based position (0 if none) and length.
     fn callPrxsubstr(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
+        const rx = (try prxIdOf(try self.ev.eval(&c.args[0]))) orelse return;
         const src = try self.callArgStr(c.args[1]);
-        const sp = prx.substr(id, src);
+        const sp = try prx.substr(rx, src);
         if (c.args[2] == .variable) try self.pdv.set(c.args[2].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args.len >= 4 and c.args[3] == .variable)
             try self.pdv.set(c.args[3].variable, .{ .num = @floatFromInt(sp.len) });
@@ -5647,7 +5649,7 @@ pub const Executor = struct {
     /// CALL PRXFREE(rx): release the compiled pattern and set the id variable missing.
     fn callPrxfree(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 1) return;
-        if (prxIdOf(try self.ev.eval(&c.args[0]))) |id| prx.free(id);
+        if (try prxIdOf(try self.ev.eval(&c.args[0]))) |rx| prx.free(rx);
         if (c.args[0] == .variable) try self.pdv.set(c.args[0].variable, Value.missing);
     }
 
@@ -5830,7 +5832,7 @@ pub const Executor = struct {
         const n: usize = combN(nf);
         const k: usize = combN(kf);
         if (k == 0 or k > n or c.args.len < 2 + k) return;
-        const seq = revolvingDoor(self.arena, n, k) catch return;
+        const seq = try revolvingDoor(self.arena, n, k);
         const asc = comptime std.sort.asc(usize);
         var pos: usize = 0;
         if (toF64(try self.ev.eval(&c.args[2])) >= 1) {
@@ -7758,7 +7760,7 @@ pub const Executor = struct {
             .str => |x| x,
             .num => |x| try format.bestNum(self.arena, x),
         };
-        return justifyField(self.arena, s, al) catch s;
+        return justifyField(self.arena, s, al);
     }
 
     /// Re-justify a width-padded field: trim the blanks, repad on the requested side
@@ -10631,7 +10633,7 @@ test "CALL LABEL(dsid, n, out) writes the variable's label via the SCL registry"
     try ds.appendRow(&.{.{ .num = 5 }});
     try f.lib.put("t", ds);
     dsfns.bind(&f.lib);
-    const id = dsfns.open("work.t");
+    const id = try dsfns.open("work.t");
     try t.expect(id >= 1);
 
     _ = try f.pdv.define("lbl", .char);

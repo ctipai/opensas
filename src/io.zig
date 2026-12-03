@@ -14,6 +14,7 @@
 //! bytes — it points at whatever fed it, and the copy happens at the write.
 
 const std = @import("std");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const ast = @import("ast.zig");
 const lex = @import("lexer.zig");
 const diag = @import("diag.zig");
@@ -1227,9 +1228,13 @@ pub fn writeFileRaw(path: []const u8, data: []const u8) bool {
     return true;
 }
 
-/// Read the whole file at `path`. Null on any open/read error.
-pub fn readFileRaw(a: std.mem.Allocator, path: []const u8) ?[]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(rawIo(), path, a, .limited(1 << 31)) catch null;
+/// Read the whole file at `path`. Null on an open/read error; a failed
+/// allocation is an error — a file that is there never reads as missing.
+pub fn readFileRaw(a: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(rawIo(), path, a, .limited(1 << 31)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
 }
 
 /// Whether a file exists at `path` (existence probe only, nothing is opened).
@@ -1264,7 +1269,8 @@ pub fn deleteMemberFiles(a: std.mem.Allocator, dir_path: []const u8, stem: []con
             std.ascii.startsWithIgnoreCase(e.name[0..dot], stem)
         else
             std.ascii.eqlIgnoreCase(e.name[0..dot], stem);
-        if (hit) victims.append(a, a.dupe(u8, e.name) catch continue) catch continue;
+        // A name not kept would be a file not deleted: a failed allocation ends the run.
+        if (hit) victims.append(a, a.dupe(u8, e.name) catch oom.unrecoverable()) catch oom.unrecoverable();
     }
     var removed: usize = 0;
     for (victims.items) |v| {
@@ -1814,10 +1820,11 @@ pub fn validName(arena: std.mem.Allocator, raw: []const u8, col: usize) []const 
     const tr = std.mem.trim(u8, raw, " \t\r\n");
     var buf: std.ArrayList(u8) = .empty;
     for (tr) |ch| {
-        buf.append(arena, if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '_') catch break;
+        // A cut or wrong name is a wrong column: a failed allocation ends the run.
+        buf.append(arena, if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '_') catch oom.unrecoverable();
     }
-    if (buf.items.len == 0) return std.fmt.allocPrint(arena, "VAR{d}", .{col + 1}) catch "VAR";
-    if (std.ascii.isDigit(buf.items[0])) buf.insert(arena, 0, '_') catch {};
+    if (buf.items.len == 0) return std.fmt.allocPrint(arena, "VAR{d}", .{col + 1}) catch oom.unrecoverable();
+    if (std.ascii.isDigit(buf.items[0])) buf.insert(arena, 0, '_') catch oom.unrecoverable();
     if (buf.items.len > 32) buf.shrinkRetainingCapacity(32);
     return buf.items;
 }

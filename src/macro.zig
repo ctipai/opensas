@@ -24,6 +24,7 @@
 //!     subset. No `&&` indirection, autocall, or string-aware keyword scanning.
 
 const std = @import("std");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const diag = @import("diag.zig");
 const lex = @import("lexer.zig"); // bindVars re-resolves &vars inside string tokens
 const functions = @import("functions.zig"); // %sysfunc routes to the DATA-step table
@@ -432,7 +433,7 @@ const State = struct {
         for (st.scopes.items) |*fr| {
             for (fr.vars.items) |*sv| {
                 if (!std.mem.eql(u8, sv.name, lname)) continue;
-                sv.prev = st.a.dupe(u8, val) catch return false;
+                sv.prev = st.a.dupe(u8, val) catch oom.unrecoverable(); // false would read "no such local"
                 return true;
             }
         }
@@ -2121,6 +2122,7 @@ fn tryAutocall(st: *State, word: []const u8) Error!bool {
     st.autocall_depth += 1;
     defer st.autocall_depth -= 1;
     process(st, text.?, &scratch) catch |e| {
+        if (e == error.OutOfMemory) return e;
         try st.diags.warn(0, "autocall file {s} failed to compile ({t})", .{ name, e });
         return st.getMacro(word) != null;
     };
@@ -2179,7 +2181,11 @@ fn handleInclude(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
 /// Returns null on any open/read error so the caller can degrade to a NOTE.
 fn readFileText(a: std.mem.Allocator, path: []const u8) ?[]const u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
-    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 31)) catch null;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 31)) catch |e| switch (e) {
+        // A file that is there is never "not found": a failed allocation ends the run.
+        error.OutOfMemory => oom.unrecoverable(),
+        else => null,
+    };
 }
 
 /// `%let name = value ;` — value is macro-expanded then blank-trimmed.
@@ -2937,7 +2943,7 @@ fn macroFn(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8), ki
     };
     for (numeric) |ni| {
         if (ni < args.items.len and args.items[ni].len > 0)
-            args.items[ni] = std.fmt.allocPrint(st.a, "{d}", .{evalInt(st, args.items[ni]) catch continue}) catch continue;
+            args.items[ni] = try std.fmt.allocPrint(st.a, "{d}", .{evalInt(st, args.items[ni]) catch continue});
     }
     const res = try computeMacroFn(st.a, kind, args.items);
     // The Q-form quotes its RESULT — mask every &/% AND comma, the same rule
@@ -3497,7 +3503,7 @@ fn handleSysget(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8
 fn envValue(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     if (name.len == 0) return null;
     if (@import("builtin").os.tag == .macos) {
-        const nz = a.dupeZ(u8, name) catch return null;
+        const nz = a.dupeZ(u8, name) catch oom.unrecoverable(); // null would read "not set"
         const v = std.c.getenv(nz) orelse return null;
         return std.mem.span(v);
     }
@@ -3512,7 +3518,7 @@ fn envValue(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     while (buf.items.len < (1 << 20)) { // environ can't exceed the kernel arg max
         const n = file.readPositional(io, &.{chunk[0..]}, buf.items.len) catch return null;
         if (n == 0) break;
-        buf.appendSlice(a, chunk[0..n]) catch return null;
+        buf.appendSlice(a, chunk[0..n]) catch oom.unrecoverable(); // null would read "not set"
     }
     return envScan(buf.items, name);
 }
