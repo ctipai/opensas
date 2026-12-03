@@ -4004,10 +4004,27 @@ pub const Executor = struct {
                 var fr = file.reader(io_, &rbuf);
                 const r = &fr.interface;
                 var list: std.ArrayList([]const u8) = .empty;
+                if (inf.recfm_f) {
+                    // RECFM=F LRECL=n (D-037): records of exactly n bytes,
+                    // taken as they are: a CR or LF is a byte of the record.
+                    // A file whose length is no multiple of n stops the step.
+                    const n = inf.lrecl.?;
+                    while (true) {
+                        const buf = try self.arena.alloc(u8, n);
+                        const got = r.readSliceShort(buf) catch {
+                            self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
+                            return error.ExecError;
+                        };
+                        if (got == 0) break;
+                        if (got < n)
+                            return self.diags.fail(error.ExecError, 0, "INFILE {s}: the last record has {d} bytes, not LRECL={d}: the file is not RECFM=F", .{ inf.path, got, n });
+                        try list.append(self.arena, buf);
+                    }
+                }
                 // Buffer slices are transient → dupe each record into the arena.
                 // null = EOF; "\n" never yields a phantom trailing "" and a blank
                 // final record survives (no pop needed, unlike splitScalar).
-                while (true) {
+                else while (true) {
                     const rec: []const u8 = if (r.takeDelimiter('\n')) |got| blk: {
                         const ln = got orelse break;
                         break :blk try self.arena.dupe(u8, ln);
@@ -13197,6 +13214,35 @@ test "INFILE reads a record of any length whole: just under, at and past the 256
     try t.expectEqual(@as(usize, 1), out.rowCount());
     // list input into the default $8 takes the record's first 8 bytes
     try t.expectEqualStrings(want.items[8][0..8], out.row(0)[out.indexOf("head").?].str);
+}
+
+test "INFILE RECFM=F LRECL=n: records of n bytes as they are, line ends included; a short last record stops the step (D-037)" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    var x = f.exec();
+    const io_ = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/fixed.dat", .{tmp.sub_path});
+    // 3 records of 6 bytes (made-up): LF, CR LF and CR inside, a NUL, blanks,
+    // and the file's closing LF as the last byte of the last record
+    const data = "ab\ncd\r\n\re\x00f   xyz\n";
+    try Io.Dir.cwd().writeFile(io_, .{ .sub_path = path, .data = data });
+    x.io = io_;
+    const got = try x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 6 });
+    try t.expect(!f.diags.hasErrors());
+    try t.expectEqual(@as(usize, 3), got.len);
+    try t.expectEqualSlices(u8, "ab\ncd\r", got[0]);
+    try t.expectEqualSlices(u8, "\n\re\x00f ", got[1]);
+    try t.expectEqualSlices(u8, "  xyz\n", got[2]);
+    // FIRSTOBS=/OBS= still apply to the fixed records
+    const two = try x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 6, .firstobs = 2, .obs = 2 });
+    try t.expectEqual(@as(usize, 1), two.len);
+    try t.expectEqualSlices(u8, got[1], two[0]);
+    // 18 bytes are not records of 4: the step stops, no short record
+    try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 4 }));
+    try t.expect(f.diags.hasErrors());
 }
 
 test "MERGE with a BY variable absent from one source fails loud, emits nothing (BUG-mergebymissing)" {

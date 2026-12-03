@@ -564,3 +564,35 @@ header or function comment), with its guard and its check.
   Check: tests/corpus/prx_id_scope.sas, prx_id_text_used.sas,
          prx_sysfunc_id.sas, prx_free_text_id.sas, prx_sysfunc_pre_pass.sas,
          prx_setup_*.sas.
+- D-037 A transport member whose columns are all text keeps its all-blank
+  records; INFILE RECFM=F LRECL=n reads fixed-length records as they are.
+  [area: io] [files: src/xport.zig, src/parser.zig, src/exec.zig]
+  Rule:  the XPORT reader reads every record of a member whose columns are
+         all text, all-blank ones included, up to the member's end. TS-140
+         ("Data records ... There is ASCII blank padding at the end of the
+         last record if necessary") lets the padding be at most 79 bytes, so
+         with a data section of L bytes and records of r bytes the member
+         holds at least floor((L - 80) / r) + 1 records. The reader keeps that
+         many and drops only the closing all-blank records past them, which
+         cannot be told from padding. A version 8 member with a positive OBSV8
+         count reads exactly that many, as before. A member with a numeric
+         column still ends at its first all-blank record (unchanged: an
+         all-zero numeric is all-zero bytes). PROC CONTENTS and NOBS= count
+         what is read. INFILE RECFM=F with LRECL=n reads records of exactly n
+         bytes with no line-end handling: a LF, a CR or a CR LF is a byte of
+         the record. A file whose length is no multiple of n stops the step.
+  Except: RECFM=F without LRECL= (SAS takes its default), RECFM=F on in-line
+         data, and RECFM=N, P, D, U, VB, VS and VBS are gaps (exit 2). RECFM=V
+         is the reader's own form. FILENAME RECFM= is unchanged.
+  Why:   ending the member at its first blank record lost every record after
+         it at exit 0. SAS 9.4 was not available to run; the rule is the one
+         TS-140's padding allows. pyreadstat 1.3.6 differs: it drops every
+         closing all-blank record (also past the padding, and also when a
+         version 8 header states the count), so a text-only member that ends
+         with more blank records than its last 79 bytes hold has more records
+         here than in pyreadstat.
+  Check: tests/corpus/xport_text_only_blank_records.sas,
+         xport_v8_text_only_blank_records.sas, infile_recfm_f.sas,
+         infile_recfm_f_short.sas, infile_recfm_gap.sas,
+         infile_recfm_f_no_lrecl.sas; the D-037 unit tests in src/xport.zig,
+         src/parser.zig and src/exec.zig.

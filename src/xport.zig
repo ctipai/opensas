@@ -191,15 +191,22 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
             break;
         }
     }
-    // Observations to the member boundary; the final all-blank record is
-    // 80-boundary padding. A stated v8 count reads exactly that many.
+    // Observations to the member boundary. A stated v8 count reads exactly
+    // that many. Without one, a member with a numeric column stops at its
+    // first all-blank record (an all-zero numeric is all-zero bytes, so it
+    // cannot be told from padding: unchanged). A member whose columns are all
+    // text reads every record, blank ones included, and drops only the
+    // closing blank records that the padding could hold (D-037).
+    const text_only = for (vars) |v| {
+        if (!v.is_char) break false;
+    } else true;
     var o = p;
     var broke_blank = false;
     var nread: usize = 0;
     while (o + obs_len <= obs_end) : (o += obs_len) {
         if (nobs) |n| if (nread == n) break;
         const rec = bytes[o .. o + obs_len];
-        if (nobs == null and allBlank(rec)) {
+        if (nobs == null and !text_only and allBlank(rec)) {
             broke_blank = true;
             break;
         }
@@ -236,7 +243,20 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
     // with padding in v5 (ponytail ceiling, pre-existing).
     if (!broke_blank and o < obs_end and !allBlank(bytes[o..obs_end]))
         return error.NotXport;
+    if (text_only) dropPadding(ds, bytes[p..obs_end], obs_len);
     return ds;
+}
+
+/// D-037: TS-140 pads the last data record with fewer than 80 blanks, so a
+/// member's data is longer than its section less 80 bytes. Records that start
+/// before that point hold data, blank or not; only closing all-blank records
+/// past it can be padding, and those are dropped (a real blank record there
+/// cannot be told from padding).
+fn dropPadding(ds: *Dataset, sect: []const u8, obs_len: usize) void {
+    const min_rows = if (sect.len >= 80) (sect.len - 80) / obs_len + 1 else 0;
+    var n = ds.rows.items.len;
+    while (n > min_rows and allBlank(sect[(n - 1) * obs_len ..][0..obs_len])) n -= 1;
+    ds.rows.shrinkRetainingCapacity(n);
 }
 
 /// Whether the 80-byte record at `p` is the section header `kind` (8 chars,
@@ -957,6 +977,83 @@ test "XPORT v8 read: LABELV9 restores a long name, a label over 40 and long form
     // falls back to the v5 scan and still returns both rows.
     try t.expectEqual(@as(usize, 2), back.rows.items.len);
     try t.expectEqual(@as(f64, 3.5), back.rows.items[0][0].num);
+}
+
+/// A text-only member (a $4, b $6: 10-byte records) whose rows are `pat`,
+/// one letter a row: 'x' a row with values, '_' an all-blank row.
+fn textOnly(a: std.mem.Allocator, pat: []const u8) !Dataset {
+    var ds = Dataset.init(a, "txt");
+    _ = try ds.addColumn("a", .char);
+    _ = try ds.addColumn("b", .char);
+    ds.setLen("a", 4);
+    ds.setLen("b", 6);
+    for (pat, 0..) |c, i| {
+        const v = if (c == 'x') try std.fmt.allocPrint(a, "r{d}", .{i + 1}) else "";
+        try ds.appendRow(&.{ .{ .str = v }, .{ .str = v } });
+    }
+    return ds;
+}
+
+fn rowNames(a: std.mem.Allocator, ds: *const Dataset) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (ds.rows.items) |r| try out.appendSlice(a, if (r[0].str.len == 0) "_," else try std.fmt.allocPrint(a, "{s},", .{r[0].str}));
+    return out.items;
+}
+
+test "XPORT read (D-037): a text-only member keeps its blank records at the start and in the middle" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "_xx", "_,r2,r3," },
+        .{ "x_x", "r1,_,r3," },
+        .{ "x___x", "r1,_,_,_,r5," },
+        .{ "_" ** 9 ++ "x", "_," ** 9 ++ "r10," },
+    };
+    for (cases) |c| {
+        var ds = try textOnly(a, c[0]);
+        const v5 = try write(a, &ds);
+        try t.expectEqualStrings(c[1], try rowNames(a, try read(a, v5, "txt")));
+        // v8 with a zero OBSV8 count reads by the same rule
+        try t.expectEqualStrings(c[1], try rowNames(a, try read(a, try asV8(a, v5, ""), "txt")));
+    }
+}
+
+test "XPORT read (D-037): only closing blank records the padding could hold are dropped" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 2 rows then 1 blank: 30 bytes in an 80-byte section, the blank is padding
+    var d1 = try textOnly(a, "xx_");
+    try t.expectEqualStrings("r1,r2,", try rowNames(a, try read(a, try write(a, &d1), "txt")));
+    // 2 rows then 22 blank: 240 bytes. Data longer than 240 - 80 holds at
+    // least 17 records, so rows 3..17 are data and only 18..24 can be padding.
+    var d2 = try textOnly(a, "xx" ++ "_" ** 22);
+    const back = try read(a, try write(a, &d2), "txt");
+    try t.expectEqualStrings("r1,r2," ++ "_," ** 15, try rowNames(a, back));
+    // a blank record over 80 bytes long can never be padding
+    var ds = Dataset.init(a, "wide");
+    _ = try ds.addColumn("c", .char);
+    ds.setLen("c", 100);
+    try ds.appendRow(&.{.{ .str = "v" }});
+    try ds.appendRow(&.{.{ .str = "" }});
+    try t.expectEqual(@as(usize, 2), (try read(a, try write(a, &ds), "wide")).rows.items.len);
+}
+
+test "XPORT read (D-037): a member with a numeric column still stops at its first all-blank record" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = Dataset.init(a, "mix");
+    _ = try ds.addColumn("n", .num);
+    _ = try ds.addColumn("c", .char);
+    try ds.appendRow(&.{ .{ .num = 1 }, .{ .str = "a" } });
+    try ds.appendRow(&.{ .{ .num = 0 }, .{ .str = "" } }); // all-zero bytes, then blanks
+    try ds.appendRow(&.{ .{ .num = 3 }, .{ .str = "c" } });
+    try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &ds), "mix")).rows.items.len);
 }
 
 test "XPORT v8 read: a stated OBSV8 count is exact, and a short file is LOUD" {
