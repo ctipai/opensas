@@ -21,6 +21,7 @@ pub const corr = @import("stat/corr.zig");
 pub const proc = @import("proc.zig");
 pub const macro = @import("macro.zig");
 pub const sql = @import("sql.zig");
+pub const oom = @import("oom.zig");
 
 test {
     _ = @import("stat/univ_histogram_bins.zig");
@@ -81,4 +82,5 @@ test {
     _ = @import("stat/univ_edf_inference.zig");
     _ = @import("macro.zig");
     _ = @import("sql.zig");
+    _ = @import("oom.zig");
 }

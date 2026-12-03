@@ -1,0 +1,6 @@
+usubjid   aeterm
+
+S1        HEADACHE
+S2        NAUSEA
+S1        HEADACHE
+S2        NAUSEA

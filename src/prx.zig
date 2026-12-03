@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const diag = @import("diag.zig");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 
 // ── compiled form ────────────────────────────────────────────────────────────
 
@@ -62,6 +63,7 @@ const Parser = struct {
     ncap: u32 = 0,
     err_msg: ?[]const u8 = null, // WHY a BadPattern — logged LOUD by parse()
     err_kind: FailKind = .invalid,
+    oom: bool = false, // the message itself could not be allocated: parse() fails with OutOfMemory
 
     const FailKind = enum { invalid, unsupported };
 
@@ -69,7 +71,10 @@ const Parser = struct {
     /// construct this engine does not implement) and bail — parse() turns this
     /// into the loud ERROR/UNSUPPORTED line tick133 demands.
     fn fail(self: *Parser, kind: FailKind, comptime fmt: []const u8, args: anytype) error{BadPattern} {
-        self.err_msg = std.fmt.allocPrint(self.a, fmt, args) catch null;
+        self.err_msg = std.fmt.allocPrint(self.a, fmt, args) catch blk: {
+            self.oom = true;
+            break :blk null;
+        };
         self.err_kind = kind;
         return error.BadPattern;
     }
@@ -475,9 +480,21 @@ const M = struct {
     multiline: bool, // /m — '^'/'$' also match at embedded \n
     caps: [][2]?usize,
     budget: usize = BUDGET,
+    /// A negative lookahead's scratch copy could not be allocated. The match
+    /// stops (every frame answers null) and `search` returns OutOfMemory: a
+    /// failed allocation is never read as "no match".
+    oom: bool = false,
+    /// The search's own frame address, and whether a frame went deeper below
+    /// it than `stack_limit` (the match then stops: `PatternTooDeep`).
+    stack_base: usize = 0,
+    too_deep: bool = false,
 
     fn run(self: *M, k: *const K, pos: usize) ?usize {
-        if (self.budget == 0) return null;
+        if (self.budget == 0 or self.oom or self.too_deep) return null;
+        if (self.stack_base -| @frameAddress() > stack_limit) {
+            self.too_deep = true;
+            return null;
+        }
         self.budget -= 1;
         switch (k.*) {
             .done => return pos,
@@ -552,7 +569,13 @@ const M = struct {
                     // Probe against a scratch copy — a (discarded) hit must not
                     // leak its captures into the real match state.
                     const save = self.caps;
-                    self.caps = self.a.dupe([2]?usize, save) catch return null;
+                    var local: [16][2]?usize = undefined;
+                    const copy = if (save.len <= local.len) local[0..save.len] else self.a.alloc([2]?usize, save.len) catch {
+                        self.oom = true;
+                        return null;
+                    };
+                    @memcpy(copy, save);
+                    self.caps = copy;
                     var hit = false;
                     for (lk.alts) |alt| {
                         var dk: K = .done;
@@ -630,7 +653,13 @@ fn flipCase(ch: u8) u8 {
 
 // ── registry + public API ────────────────────────────────────────────────────
 
-const Entry = struct {
+/// Allocation is one way a PRX call can fail other than its pattern; a match
+/// that would recurse past the engine's stack bound (`stack_limit`) is the
+/// other. Both are returned, never read as "no match", 0, a blank or a missing id.
+pub const Error = error{ OutOfMemory, PatternTooDeep };
+
+pub const Entry = struct {
+    id: u32 = 0, // 0 for a pattern given as text to a PRX call (no id: see `literal`)
     prog: Prog,
     ncap: u32,
     ic: bool = false,
@@ -642,32 +671,263 @@ const Entry = struct {
     last_src: []const u8 = "",
     last_caps: [][2]?usize = &.{},
     last_which: usize = 0, // PRXPAREN: highest capture group that matched
+    // Buffers owned by the entry and reused by every call, so a match costs
+    // no memory once the longest source has been seen: `scratch` holds a
+    // search's captures, `caps_buf` the last match's, `src_buf` its source.
+    a: std.mem.Allocator,
+    scratch: [][2]?usize,
+    caps_buf: [][2]?usize,
+    src_buf: std.ArrayList(u8) = .empty,
+    /// Made by %SYSFUNC(PRXPARSE) in open code, not by a step: it lives for
+    /// the run, so every step can use the id (see `run_scope`).
+    for_run: bool = false,
+    /// Made by the run's setup pass (see `pre_pass`): valid until it ends.
+    for_pre: bool = false,
+
+    /// Clear the match state, as a freshly compiled pattern has it.
+    fn clearMatch(e: *Entry) void {
+        e.last_src = "";
+        e.last_caps = &.{};
+        e.last_which = 0;
+    }
 };
 
 const Match = struct { s: usize, e: usize, caps: [][2]?usize };
 
+// Pointer stability. A caller gets a `*Entry` and uses it right away, but no
+// entry ever moves while it exists: every entry is allocated on its own (the
+// id list holds pointers), and an entry is freed only by the end of a step,
+// the end of a run, or the eviction of one cached text pattern (below). The
+// PRX entry points also evaluate every argument before they resolve the
+// pattern, so no evaluation can run between resolving an entry and using it.
+
 var g_arena: ?std.heap.ArenaAllocator = null;
-var g_entries: std.ArrayList(Entry) = .empty;
+/// The patterns `run_scope` made, freed only at the end of the run.
+var g_run_arena: ?std.heap.ArenaAllocator = null;
+/// PRXPARSE's patterns, in id order (ids ascend, but are not dense: see `literal`).
+/// The list itself is in `g_backing`, as it outlives a step's arena.
+var g_entries: std.ArrayList(*Entry) = .empty;
+
+/// Set while %SYSFUNC runs PRXPARSE in open code: that id was made by no
+/// step, so it lives for the run and every later step can use it.
+pub var run_scope: bool = false;
+
+/// Set while the run's setup pass expands the program: a PRXPARSE then makes
+/// a pattern that lives only until the pass ends (see `endPrePass`).
+pub var pre_pass: bool = false;
+/// The setup pass's patterns, all freed when it ends.
+var g_pre_arena: ?std.heap.ArenaAllocator = null;
+
+pub fn beginPrePass() void {
+    pre_pass = true;
+}
+
+/// The end of the setup pass, however it ends: its patterns are dropped. The
+/// id numbers it used stay used up, as they always were; the run expands the
+/// program again and that pass's PRXPARSE gets the next number, so a later use
+/// of a setup-pass number names no pattern and is the ERROR.
+pub fn endPrePass() void {
+    pre_pass = false;
+    var kept: usize = 0;
+    for (g_entries.items) |e| if (!e.for_pre) {
+        g_entries.items[kept] = e;
+        kept += 1;
+    };
+    g_entries.shrinkRetainingCapacity(kept);
+    if (g_pre_arena) |*ar| ar.deinit();
+    g_pre_arena = null;
+}
+/// The last id handed out. A pattern given as text to PRXMATCH and the rest
+/// consumes an id too, as it did when every such call compiled a new entry,
+/// so the ids PRXPARSE returns are the same numbers as before.
+var g_next_id: u32 = 0;
+
+/// Patterns given as text (`prxmatch('/re/', s)`), compiled once per distinct
+/// text. Each has its own arena, so it can be freed alone: when `lit_max`
+/// texts are cached, a new text evicts the one used longest ago. The slots
+/// are on a list in order of use, the newest first, so the oldest is its tail.
+const LitSlot = struct {
+    arena: std.heap.ArenaAllocator,
+    entry: Entry,
+    key: []const u8,
+    newer: ?*LitSlot = null,
+    older: ?*LitSlot = null,
+};
+var g_lit: std.StringHashMapUnmanaged(*LitSlot) = .empty;
+var g_lru_newest: ?*LitSlot = null;
+var g_lru_oldest: ?*LitSlot = null;
+const lit_max = 256;
+
+fn lruUnlink(slot: *LitSlot) void {
+    if (slot.newer) |n| n.older = slot.older else g_lru_newest = slot.older;
+    if (slot.older) |o| o.newer = slot.newer else g_lru_oldest = slot.newer;
+    slot.newer = null;
+    slot.older = null;
+}
+
+fn lruPushNewest(slot: *LitSlot) void {
+    slot.newer = null;
+    slot.older = g_lru_newest;
+    if (g_lru_newest) |n| n.newer = slot else g_lru_oldest = slot;
+    g_lru_newest = slot;
+}
+
+/// The deepest a match may recurse, in bytes of stack below the search's own
+/// frame. Past it the match stops with `PatternTooDeep`, an ERROR, never
+/// SIGSEGV. The CLI runs the interpreter on a 64 MiB stack and sets 48 MiB;
+/// the default suits the 8 MiB main thread of the unit tests.
+pub var stack_limit: usize = 2 << 20;
 
 /// Drop the compiled-pattern registry from a prior run (taste #12) — entries
 /// live in this module's arena; a stale id must not match in the next run.
 pub fn resetPerRun() void {
-    if (g_arena) |*ar| ar.deinit();
-    g_arena = null;
+    endStep();
+    if (g_run_arena) |*ar| ar.deinit();
+    g_run_arena = null;
+    g_entries.deinit(g_backing);
     g_entries = .empty;
+    endPrePass();
+    g_next_id = 0;
+    run_scope = false;
 }
 
+/// The end of a step: its compiled patterns are freed, as SAS frees a step's
+/// PRXPARSE ids when the step ends. Ids keep counting up, so an id number a
+/// later step is given is the one it was given before. A later use of an
+/// earlier step's id is an unknown id: the caller reports an ERROR.
+pub fn endStep() void {
+    // Keep the run's entries (in id order), drop the step's.
+    var kept: usize = 0;
+    for (g_entries.items) |e| if (e.for_run) {
+        g_entries.items[kept] = e;
+        kept += 1;
+    };
+    g_entries.shrinkRetainingCapacity(kept);
+    if (g_arena) |*ar| ar.deinit();
+    g_arena = null;
+    dropLiterals();
+}
+
+fn dropLiterals() void {
+    var it = g_lit.valueIterator();
+    while (it.next()) |slot| freeSlot(slot.*);
+    g_lit.deinit(g_backing);
+    g_lit = .empty;
+    g_lru_newest = null;
+    g_lru_oldest = null;
+}
+
+fn freeSlot(slot: *LitSlot) void {
+    slot.arena.deinit();
+    g_backing.destroy(slot);
+}
+
+/// Take the cached text pattern used longest ago out of the cache, its arena
+/// emptied but its memory kept, to hold the next text (no page is unmapped
+/// and mapped again for each new text once the cache is full).
+fn evictOne() *LitSlot {
+    const victim = g_lru_oldest.?; // called only on a full cache
+    lruUnlink(victim);
+    _ = g_lit.remove(victim.key);
+    _ = victim.arena.reset(.retain_capacity);
+    return victim;
+}
+
+/// The registry's backing allocator; a test swaps in a failing one.
+var g_backing: std.mem.Allocator = oom.page;
+
 fn arena() std.mem.Allocator {
-    if (g_arena == null) g_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    if (g_arena == null) g_arena = std.heap.ArenaAllocator.init(g_backing);
     return g_arena.?.allocator();
+}
+
+fn preArena() std.mem.Allocator {
+    if (g_pre_arena == null) g_pre_arena = std.heap.ArenaAllocator.init(g_backing);
+    return g_pre_arena.?.allocator();
+}
+
+fn runArena() std.mem.Allocator {
+    if (g_run_arena == null) g_run_arena = std.heap.ArenaAllocator.init(g_backing);
+    return g_run_arena.?.allocator();
 }
 
 /// Compile a SAS PRX pattern (`/re/flags`, `s/re/repl/flags`, or a bare `re`) and
 /// register it; returns the 1-based id, or null on a compile error — LOUDLY
 /// (GAP-prxinvalidnote): an invalid pattern logs ERROR, an unimplemented
 /// construct logs UNSUPPORTED and marks the opensas gap (exit 2, D-009).
-pub fn parse(pattern: []const u8) ?u32 {
-    const a = arena();
+pub fn parse(pattern: []const u8) Error!?u32 {
+    // The setup pass expands the program as the run will, so its patterns
+    // work for the rest of that pass; `endPrePass` drops them.
+    const a = if (pre_pass) preArena() else if (run_scope) runArena() else arena();
+    const e = try a.create(Entry);
+    e.* = (try compile(a, pattern)) orelse return null;
+    e.for_pre = pre_pass;
+    e.for_run = run_scope and !pre_pass;
+    try g_entries.ensureUnusedCapacity(g_backing, 1);
+    g_next_id += 1;
+    e.id = g_next_id;
+    g_entries.appendAssumeCapacity(e);
+    return e.id;
+}
+
+/// A pattern given as text in place of an id: compiled on its first use and
+/// served from the cache after, with its match state cleared each time so
+/// every call sees what a fresh compile gave (no earlier match, not freed).
+/// Null on a compile error, logged LOUD on every call as before.
+pub fn literal(pattern: []const u8) Error!?*Entry {
+    if (g_lit.get(pattern)) |slot| {
+        g_next_id += 1;
+        lruUnlink(slot);
+        lruPushNewest(slot);
+        slot.entry.clearMatch();
+        slot.entry.freed = false;
+        return &slot.entry;
+    }
+    try g_lit.ensureUnusedCapacity(g_backing, 1);
+    const slot = if (g_lit.count() >= lit_max) evictOne() else blk: {
+        const sl = try g_backing.create(LitSlot);
+        sl.* = .{ .arena = std.heap.ArenaAllocator.init(g_backing), .entry = undefined, .key = "" };
+        break :blk sl;
+    };
+    errdefer freeSlot(slot);
+    const a = slot.arena.allocator();
+    slot.entry = (try compile(a, pattern)) orelse {
+        freeSlot(slot);
+        return null;
+    };
+    slot.key = try a.dupe(u8, pattern);
+    g_next_id += 1;
+    g_lit.putAssumeCapacity(slot.key, slot);
+    lruPushNewest(slot);
+    return &slot.entry;
+}
+
+/// The same text pattern again, for a CALL routine that resolved it when its
+/// first argument was evaluated (using up the id number then, as SAS reads
+/// arguments left to right) and resolves it again after its other arguments,
+/// some of which may have evicted it. Uses no id number; starts fresh.
+pub fn literalAgain(pattern: []const u8) Error!?*Entry {
+    const before = g_next_id;
+    const e = try literal(pattern);
+    g_next_id = before;
+    return e;
+}
+
+/// The pattern PRXPARSE registered under `id` in this step, or null: an id no
+/// pattern has, one a pattern given as text used up, or an earlier step's.
+pub fn lookup(id: u32) ?*Entry {
+    const items = g_entries.items;
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (items[mid].id == id) return items[mid];
+        if (items[mid].id < id) lo = mid + 1 else hi = mid;
+    }
+    return null;
+}
+
+fn compile(a: std.mem.Allocator, pattern: []const u8) Error!?Entry {
     var body: []const u8 = pattern;
     var repl: ?[]const u8 = null;
     var flags: []const u8 = "";
@@ -695,9 +955,9 @@ pub fn parse(pattern: []const u8) ?u32 {
         flags = pattern[m1 + 1 ..];
     }
 
-    var p = Parser{ .a = a, .src = a.dupe(u8, body) catch return null };
+    var p = Parser{ .a = a, .src = try a.dupe(u8, body) };
     const alts = p.parseAlt() catch |err| {
-        if (err == error.OutOfMemory) return null;
+        if (err == error.OutOfMemory or p.oom) return error.OutOfMemory;
         switch (p.err_kind) {
             .invalid => loudInvalid("{s} in PRX pattern \"{s}\"", .{ p.err_msg orelse "invalid syntax", pattern }),
             .unsupported => loudUnsup("{s}", .{p.err_msg orelse "PRX construct"}),
@@ -709,7 +969,13 @@ pub fn parse(pattern: []const u8) ?u32 {
         return null;
     }
 
-    var e = Entry{ .prog = .{ .alts = alts }, .ncap = p.ncap };
+    var e = Entry{
+        .prog = .{ .alts = alts },
+        .ncap = p.ncap,
+        .a = a,
+        .scratch = try a.alloc([2]?usize, p.ncap + 1),
+        .caps_buf = try a.alloc([2]?usize, p.ncap + 1),
+    };
     for (flags) |f| switch (f) {
         'i' => e.ic = true,
         'g' => e.global = true,
@@ -723,14 +989,13 @@ pub fn parse(pattern: []const u8) ?u32 {
     };
     if (repl) |r| {
         p.checkRepl(r) catch {
+            if (p.oom) return error.OutOfMemory;
             loudInvalid("{s} in PRX pattern \"{s}\"", .{ p.err_msg orelse "invalid replacement", pattern });
             return null;
         };
-        e.repl = a.dupe(u8, r) catch return null;
+        e.repl = try a.dupe(u8, r);
     }
-
-    g_entries.append(a, e) catch return null;
-    return @intCast(g_entries.items.len); // 1-based id
+    return e;
 }
 
 /// Scan for the closing delimiter, honoring `\<d>` escapes — `/a\//` is the
@@ -780,23 +1045,21 @@ fn loudUnsup(comptime fmt: []const u8, args: anytype) void {
     }
 }
 
-fn entryAt(id: u32) ?*Entry {
-    if (id == 0 or id > g_entries.items.len) return null;
-    return &g_entries.items[id - 1];
-}
-
-/// First match of `entry` in `text` at or after `from`, capture spans filled.
-fn search(e: *Entry, text: []const u8, from: usize) ?Match {
-    const a = arena();
+/// First match of `entry` in `text` at or after `from`, capture spans filled
+/// in the entry's scratch (valid until its next search).
+fn search(e: *Entry, text: []const u8, from: usize) Error!?Match {
+    const caps = e.scratch;
     var s = from;
     while (s <= text.len) : (s += 1) {
-        const caps = a.alloc([2]?usize, e.ncap + 1) catch return null;
         @memset(caps, .{ null, null });
-        var m = M{ .a = a, .text = text, .ic = e.ic, .dotall = e.dotall, .multiline = e.multiline, .caps = caps };
+        var m = M{ .a = e.a, .text = text, .ic = e.ic, .dotall = e.dotall, .multiline = e.multiline, .caps = caps, .stack_base = @frameAddress() };
         for (e.prog.alts) |alt| {
             var doneK: K = .done;
             var seqK = K{ .seq = .{ .terms = alt, .i = 0, .next = &doneK } };
-            if (m.run(&seqK, s)) |end| {
+            const hit = m.run(&seqK, s);
+            if (m.oom) return error.OutOfMemory;
+            if (m.too_deep) return error.PatternTooDeep;
+            if (hit) |end| {
                 caps[0] = .{ s, end };
                 return .{ .s = s, .e = end, .caps = caps };
             }
@@ -814,21 +1077,29 @@ fn whichLast(caps: [][2]?usize) usize {
     return 0;
 }
 
+/// Keep a match for PRXPOSN/PRXPAREN: its source and captures, copied into
+/// the entry's own buffers. Nothing changes unless all of it is kept.
+fn record(e: *Entry, src: []const u8, mt: Match) Error!void {
+    e.src_buf.clearRetainingCapacity();
+    try e.src_buf.appendSlice(e.a, src);
+    @memcpy(e.caps_buf, mt.caps);
+    e.last_src = e.src_buf.items;
+    e.last_caps = e.caps_buf;
+    e.last_which = whichLast(e.caps_buf);
+}
+
 /// PRXMATCH: 1-based position of the first match in `source` (0 if none). Records
 /// the capture state on the entry for a later PRXPOSN/PRXPAREN.
-pub fn matchId(id: u32, source: []const u8) usize {
-    const e = entryAt(id) orelse return 0;
+pub fn matchId(e: *Entry, source: []const u8) Error!usize {
     if (e.freed) return 0;
-    const mt = search(e, source, 0) orelse return 0;
-    e.last_src = arena().dupe(u8, source) catch return 0;
-    e.last_caps = mt.caps;
-    e.last_which = whichLast(mt.caps);
+    const mt = (try search(e, source, 0)) orelse return 0;
+    try record(e, source, mt);
     return mt.s + 1;
 }
 
 /// PRXPOSN: the substring captured by group `n` in the last match, or "".
-pub fn posn(id: u32, n: usize) []const u8 {
-    const e = entryAt(id) orelse return "";
+/// Valid until the entry's next match.
+pub fn posn(e: *const Entry, n: usize) []const u8 {
     if (n >= e.last_caps.len) return "";
     const span = e.last_caps[n];
     if (span[0]) |lo| if (span[1]) |hi| if (hi <= e.last_src.len) return e.last_src[lo..hi];
@@ -836,8 +1107,7 @@ pub fn posn(id: u32, n: usize) []const u8 {
 }
 
 /// PRXPAREN: number of the last (highest) capture group that matched.
-pub fn paren(id: u32) usize {
-    const e = entryAt(id) orelse return 0;
+pub fn paren(e: *const Entry) usize {
     return e.last_which;
 }
 
@@ -845,41 +1115,32 @@ pub fn paren(id: u32) usize {
 /// "no match" (SAS leaves position and length 0 in that case).
 pub const Span = struct { pos: usize = 0, len: usize = 0 };
 
-fn record(e: *Entry, src: []const u8, mt: Match) void {
-    e.last_src = arena().dupe(u8, src) catch "";
-    e.last_caps = mt.caps;
-    e.last_which = whichLast(mt.caps);
-}
-
-/// CALL PRXSUBSTR: first match of `id` in `source` → its 1-based position and
+/// CALL PRXSUBSTR: first match of `e` in `source` → its 1-based position and
 /// length (0/0 if none). Records the capture buffers for a later CALL PRXPOSN.
-pub fn substr(id: u32, source: []const u8) Span {
-    const e = entryAt(id) orelse return .{};
+pub fn substr(e: *Entry, source: []const u8) Error!Span {
     if (e.freed) return .{};
-    const mt = search(e, source, 0) orelse return .{};
-    record(e, source, mt);
+    const mt = (try search(e, source, 0)) orelse return .{};
+    try record(e, source, mt);
     return .{ .pos = mt.s + 1, .len = mt.e - mt.s };
 }
 
 /// CALL PRXNEXT: next match at/after 1-based `start`, not past 1-based `stop` →
 /// its position and length (0/0 if none). The caller advances `start` past the
 /// returned match to iterate. Records the capture buffers.
-pub fn next(id: u32, source: []const u8, start: usize, stop: usize) Span {
-    const e = entryAt(id) orelse return .{};
+pub fn next(e: *Entry, source: []const u8, start: usize, stop: usize) Error!Span {
     if (e.freed) return .{};
     const from = if (start >= 1) start - 1 else 0;
     const hi = if (stop >= 1 and stop <= source.len) stop else source.len;
     if (from > hi) return .{};
     const region = source[0..hi];
-    const mt = search(e, region, from) orelse return .{};
-    record(e, region, mt);
+    const mt = (try search(e, region, from)) orelse return .{};
+    try record(e, region, mt);
     return .{ .pos = mt.s + 1, .len = mt.e - mt.s };
 }
 
 /// CALL PRXPOSN: 1-based position and length of capture group `n` in the last
 /// match (0/0 if the group did not match).
-pub fn posnSpan(id: u32, n: usize) Span {
-    const e = entryAt(id) orelse return .{};
+pub fn posnSpan(e: *const Entry, n: usize) Span {
     if (n >= e.last_caps.len) return .{};
     const span = e.last_caps[n];
     if (span[0]) |lo| if (span[1]) |sp_hi| return .{ .pos = lo + 1, .len = sp_hi - lo };
@@ -888,25 +1149,22 @@ pub fn posnSpan(id: u32, n: usize) Span {
 
 /// CALL PRXFREE: release the compiled pattern. The id slot stays (ids remain
 /// stable) but the pattern no longer matches — SAS also sets the id var to missing.
-pub fn free(id: u32) void {
-    if (entryAt(id)) |e| e.freed = true;
+pub fn free(e: *Entry) void {
+    e.freed = true;
 }
 
 /// A literal PRXPARSE call site returns the same id on later executions. After
 /// PRXFREE, SAS makes that id usable again when the call site runs once more.
 pub fn reuse(id: u32) void {
-    if (entryAt(id)) |e| if (e.freed) {
+    if (lookup(id)) |e| if (e.freed) {
         e.freed = false;
-        e.last_src = "";
-        e.last_caps = &.{};
-        e.last_which = 0;
+        e.clearMatch();
     };
 }
 
 /// PRXCHANGE: apply the entry's s/// substitution to `source`, up to `times`
 /// replacements (< 0 or the /g flag → all), returning the result in `out_a`.
-pub fn change(out_a: std.mem.Allocator, id: u32, times: i64, source: []const u8) ![]const u8 {
-    const e = entryAt(id) orelse return out_a.dupe(u8, source);
+pub fn change(out_a: std.mem.Allocator, e: *Entry, times: i64, source: []const u8) Error![]const u8 {
     if (e.freed) return out_a.dupe(u8, source);
     const repl = e.repl orelse return out_a.dupe(u8, source);
     const unlimited = e.global or times < 0;
@@ -916,7 +1174,7 @@ pub fn change(out_a: std.mem.Allocator, id: u32, times: i64, source: []const u8)
     var done: i64 = 0;
     while (pos <= source.len) {
         if (!unlimited and done >= times) break;
-        const mt = search(e, source, pos) orelse break;
+        const mt = (try search(e, source, pos)) orelse break;
         try out.appendSlice(out_a, source[pos..mt.s]);
         try expand(out_a, &out, repl, source, mt.caps);
         done += 1;
@@ -956,34 +1214,50 @@ fn expand(a: std.mem.Allocator, out: *std.ArrayList(u8), repl: []const u8, src: 
 
 const t = std.testing;
 
+// Test shorthands over the error-returning API: a failed allocation in a test
+// is a test failure, not a value.
+fn tp(pattern: []const u8) ?*Entry {
+    const id = (parse(pattern) catch unreachable) orelse return null;
+    return lookup(id);
+}
+fn tm(e: *Entry, src: []const u8) usize {
+    return matchId(e, src) catch unreachable;
+}
+fn tsub(e: *Entry, src: []const u8) Span {
+    return substr(e, src) catch unreachable;
+}
+fn tnext(e: *Entry, src: []const u8, start: usize, stop: usize) Span {
+    return next(e, src, start, stop) catch unreachable;
+}
+
 test "prxparse + prxmatch: literal, classes, anchors, alternation" {
     // "xabcy": 'a' at index 1 → 1-based position 2
-    try t.expectEqual(@as(usize, 2), matchId(parse("/abc/").?, "xabcy"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/abc/").?, "xyz"));
+    try t.expectEqual(@as(usize, 2), tm(tp("/abc/").?, "xabcy"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/abc/").?, "xyz"));
     // \d+ finds the digit run
-    try t.expectEqual(@as(usize, 4), matchId(parse("/\\d+/").?, "abc123"));
+    try t.expectEqual(@as(usize, 4), tm(tp("/\\d+/").?, "abc123"));
     // anchors
-    try t.expectEqual(@as(usize, 1), matchId(parse("/^\\w+$/").?, "hello"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/^\\w+$/").?, "hi there"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/^\\w+$/").?, "hello"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/^\\w+$/").?, "hi there"));
     // alternation + quantifier
-    try t.expectEqual(@as(usize, 1), matchId(parse("/(cat|dog)s?/").?, "cats"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/(cat|dog)s?/").?, "cats"));
     // ignorecase flag
-    try t.expectEqual(@as(usize, 1), matchId(parse("/abc/i").?, "ABC"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/abc/i").?, "ABC"));
     // char class range
-    try t.expectEqual(@as(usize, 3), matchId(parse("/[0-9]+/").?, "ab42"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/[0-9]+/").?, "ab42"));
 }
 
 test "prxposn + prxparen: capture groups" {
-    const rx = parse("/(\\d+)-(\\d+)/").?;
-    try t.expect(matchId(rx, "code 12-345 end") > 0);
+    const rx = tp("/(\\d+)-(\\d+)/").?;
+    try t.expect(tm(rx, "code 12-345 end") > 0);
     try t.expectEqualStrings("12", posn(rx, 1));
     try t.expectEqualStrings("345", posn(rx, 2));
     try t.expectEqualStrings("12-345", posn(rx, 0)); // whole match
     try t.expectEqual(@as(usize, 2), paren(rx)); // last matched group
 
     // alternation picks the matching branch for PRXPAREN
-    const rx2 = parse("/(a)|(b)/").?;
-    _ = matchId(rx2, "zzb");
+    const rx2 = tp("/(a)|(b)/").?;
+    _ = tm(rx2, "zzb");
     try t.expectEqual(@as(usize, 2), paren(rx2));
 }
 
@@ -993,42 +1267,42 @@ test "prxchange: substitution, global and count-limited" {
     const a = arena_i.allocator();
 
     // global replace of digit runs
-    const g = parse("s/\\d+/#/").?; // no /g, but times=-1 → all
+    const g = tp("s/\\d+/#/").?; // no /g, but times=-1 → all
     try t.expectEqualStrings("a#b#c", try change(a, g, -1, "a1b22c"));
     // capture reference in the replacement
-    const swap = parse("s/(\\w+)=(\\w+)/$2:$1/").?;
+    const swap = tp("s/(\\w+)=(\\w+)/$2:$1/").?;
     try t.expectEqualStrings("y:x", try change(a, swap, -1, "x=y"));
     // count-limited: only the first
-    const one_ = parse("s/o/0/").?;
+    const one_ = tp("s/o/0/").?;
     try t.expectEqualStrings("f0obar", try change(a, one_, 1, "foobar"));
     // /g flag replaces all
-    const gg = parse("s/o/0/g").?;
+    const gg = tp("s/o/0/g").?;
     try t.expectEqualStrings("f00bar", try change(a, gg, 1, "foobar"));
 }
 
 test "CALL PRXSUBSTR / PRXNEXT / PRXPOSN spans + PRXFREE" {
     // PRXSUBSTR: first match position + length
-    const rx = parse("/\\d+/").?;
-    const sp = substr(rx, "ab123cd");
+    const rx = tp("/\\d+/").?;
+    const sp = tsub(rx, "ab123cd");
     try t.expectEqual(@as(usize, 3), sp.pos); // '1' at 1-based col 3
     try t.expectEqual(@as(usize, 3), sp.len); // "123"
 
     // PRXNEXT: iterate every digit run in "a1b22c333"
     const src = "a1b22c333";
-    const m1 = next(rx, src, 1, src.len);
+    const m1 = tnext(rx, src, 1, src.len);
     try t.expectEqual(@as(usize, 2), m1.pos); // "1"
     try t.expectEqual(@as(usize, 1), m1.len);
-    const m2 = next(rx, src, m1.pos + m1.len, src.len); // advance past the first
+    const m2 = tnext(rx, src, m1.pos + m1.len, src.len); // advance past the first
     try t.expectEqual(@as(usize, 4), m2.pos); // "22"
     try t.expectEqual(@as(usize, 2), m2.len);
-    const m3 = next(rx, src, m2.pos + m2.len, src.len);
+    const m3 = tnext(rx, src, m2.pos + m2.len, src.len);
     try t.expectEqual(@as(usize, 7), m3.pos); // "333"
     try t.expectEqual(@as(usize, 3), m3.len);
-    try t.expectEqual(@as(usize, 0), next(rx, src, m3.pos + m3.len, src.len).pos); // no more
+    try t.expectEqual(@as(usize, 0), tnext(rx, src, m3.pos + m3.len, src.len).pos); // no more
 
     // CALL PRXPOSN: capture group spans from the last match
-    const cap = parse("/(\\d+)-(\\d+)/").?;
-    try t.expect(matchId(cap, "x 12-345") > 0);
+    const cap = tp("/(\\d+)-(\\d+)/").?;
+    try t.expect(tm(cap, "x 12-345") > 0);
     const g1 = posnSpan(cap, 1);
     try t.expectEqual(@as(usize, 3), g1.pos); // "12" at col 3
     try t.expectEqual(@as(usize, 2), g1.len);
@@ -1037,10 +1311,10 @@ test "CALL PRXSUBSTR / PRXNEXT / PRXPOSN spans + PRXFREE" {
     try t.expectEqual(@as(usize, 3), g2.len);
 
     // PRXFREE: after freeing, the pattern no longer matches
-    const fr = parse("/x/").?;
-    try t.expect(matchId(fr, "axb") > 0);
+    const fr = tp("/x/").?;
+    try t.expect(tm(fr, "axb") > 0);
     free(fr);
-    try t.expectEqual(@as(usize, 0), matchId(fr, "axb"));
+    try t.expectEqual(@as(usize, 0), tm(fr, "axb"));
 }
 
 test "BUG-prxquant: {n} {n,} {n,m} bounded quantifiers + \\b word boundary" {
@@ -1049,51 +1323,51 @@ test "BUG-prxquant: {n} {n,} {n,m} bounded quantifiers + \\b word boundary" {
     const a = ai.allocator();
 
     // {n}: exactly n
-    try t.expect(matchId(parse("/^\\d{3}$/").?, "123") > 0);
-    try t.expectEqual(@as(usize, 0), matchId(parse("/^\\d{3}$/").?, "12"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/^\\d{3}$/").?, "1234"));
+    try t.expect(tm(tp("/^\\d{3}$/").?, "123") > 0);
+    try t.expectEqual(@as(usize, 0), tm(tp("/^\\d{3}$/").?, "12"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/^\\d{3}$/").?, "1234"));
 
     // {n,}: n or more
-    try t.expect(matchId(parse("/^a{2,}$/").?, "aaaa") > 0);
-    try t.expectEqual(@as(usize, 0), matchId(parse("/^a{2,}$/").?, "a"));
+    try t.expect(tm(tp("/^a{2,}$/").?, "aaaa") > 0);
+    try t.expectEqual(@as(usize, 0), tm(tp("/^a{2,}$/").?, "a"));
 
     // {n,m}: between n and m — greedy, so it consumes as many as allowed
-    const zip = parse("/\\d{3,5}/").?;
-    try t.expectEqual(@as(usize, 1), matchId(zip, "12345")); // matches at pos 1
+    const zip = tp("/\\d{3,5}/").?;
+    try t.expectEqual(@as(usize, 1), tm(zip, "12345")); // matches at pos 1
     // greedy {3,5} over 7 digits takes the first 5 (verify via a capture change)
-    const cap = parse("s/(\\d{3,5})/[$1]/").?;
+    const cap = tp("s/(\\d{3,5})/[$1]/").?;
     try t.expectEqualStrings("[12345]67", try change(a, cap, -1, "1234567"));
 
     // a malformed brace is a literal '{'
-    try t.expect(matchId(parse("/a{b/").?, "a{b") > 0);
+    try t.expect(tm(tp("/a{b/").?, "a{b") > 0);
 
     // \b word boundary: "cat" as a whole word, not inside "category"
-    const wb = parse("/\\bcat\\b/").?;
-    try t.expect(matchId(wb, "the cat sat") > 0);
-    try t.expectEqual(@as(usize, 0), matchId(wb, "category"));
+    const wb = tp("/\\bcat\\b/").?;
+    try t.expect(tm(wb, "the cat sat") > 0);
+    try t.expectEqual(@as(usize, 0), tm(wb, "category"));
     // \bcat matches the start of "category" (boundary before, none required after)
-    try t.expect(matchId(parse("/\\bcat/").?, "category") > 0);
+    try t.expect(tm(tp("/\\bcat/").?, "category") > 0);
     // \B non-boundary: "cat" only when NOT at a word boundary → inside "scatter"
-    try t.expect(matchId(parse("/\\Bcat/").?, "scatter") > 0);
-    try t.expectEqual(@as(usize, 0), matchId(parse("/\\Bcat/").?, "cat"));
+    try t.expect(tm(tp("/\\Bcat/").?, "scatter") > 0);
+    try t.expectEqual(@as(usize, 0), tm(tp("/\\Bcat/").?, "cat"));
 }
 
 test "BUG-prxbackref: back references \\1-\\9 match the captured text" {
     // doc-finder tick133's SAS-verified table
-    try t.expectEqual(@as(usize, 3), matchId(parse("/(ab)\\1/").?, "zzababzz"));
-    try t.expectEqual(@as(usize, 3), matchId(parse("/(\\w)\\1/").?, "hello"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/(\\w)\\1/").?, "world"));
-    try t.expectEqual(@as(usize, 1), matchId(parse("/(\\d+)-\\1/").?, "34-34"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/(\\d+)-\\1/").?, "34-56"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/(ab)\\1/").?, "zzababzz"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/(\\w)\\1/").?, "hello"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/(\\w)\\1/").?, "world"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/(\\d+)-\\1/").?, "34-34"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/(\\d+)-\\1/").?, "34-56"));
     // /i: capture "AB", the reference matches "ab"
-    try t.expectEqual(@as(usize, 3), matchId(parse("/(ab)\\1/i").?, "zzABabzz"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/(ab)\\1/i").?, "zzABabzz"));
     // a group that didn't participate fails the reference (PCRE), never matches empty
-    try t.expectEqual(@as(usize, 0), matchId(parse("/(x)|(b)\\2/").?, "ab"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/(x)|(b)\\2/").?, "ab"));
     // multi-digit reference
-    try t.expectEqual(@as(usize, 1), matchId(parse("/(a)(b)(c)(d)(e)(f)(g)(h)(i)\\9/").?, "abcdefghii"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/(a)(b)(c)(d)(e)(f)(g)(h)(i)\\9/").?, "abcdefghii"));
     // a reference past the opened groups is a compile ERROR, LOUD — not a literal digit
     g_test_last_err = "";
-    try t.expect(parse("/(a)\\2/") == null);
+    try t.expect(tp("/(a)\\2/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_err, "invalid back reference") != null);
 }
 
@@ -1104,104 +1378,314 @@ test "GAP-prxrepldoubledigit: replacement $num is multi-digit, mirrors \\num" {
 
     // $10 = capture buffer 10 (Functions ref, printed p.1713: "num is a
     // positive integer") — not group 1 + a literal "0".
-    const rx = parse("s/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/$10-$1/").?;
+    const rx = tp("s/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/$10-$1/").?;
     try t.expectEqualStrings("j-akl", try change(a, rx, -1, "abcdefghijkl"));
     // $1-$9 unchanged (controls)
-    const rx9 = parse("s/(a)(b)(c)(d)(e)(f)(g)(h)(i)/$9$8$7$6$5$4$3$2$1/").?;
+    const rx9 = tp("s/(a)(b)(c)(d)(e)(f)(g)(h)(i)/$9$8$7$6$5$4$3$2$1/").?;
     try t.expectEqualStrings("ihgfedcba", try change(a, rx9, -1, "abcdefghi"));
     // $0 = whole match
-    const rx0 = parse("s/(a)(b)/[$0]/").?;
+    const rx0 = tp("s/(a)(b)/[$0]/").?;
     try t.expectEqualStrings("[ab]", try change(a, rx0, -1, "ab"));
     // \num in the replacement follows the same multi-digit rule
-    const rxb = parse("s/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/\\10/").?;
+    const rxb = tp("s/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/\\10/").?;
     try t.expectEqualStrings("jkl", try change(a, rxb, -1, "abcdefghijkl"));
     // \10 on the PATTERN side resolves to group 10 (the verified asymmetry)
-    try t.expectEqual(@as(usize, 1), matchId(parse("/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\\10/").?, "abcdefghijj"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\\10/").?, "abcdefghija0"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\\10/").?, "abcdefghijj"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\\10/").?, "abcdefghija0"));
 
     // ambiguity rule, mirroring the pattern side exactly: $10 with only 5
     // groups is a LOUD compile ERROR — never group 1 + a literal tail.
     g_test_last_err = "";
-    try t.expect(parse("s/(a)(b)(c)(d)(e)/$10/") == null);
+    try t.expect(tp("s/(a)(b)(c)(d)(e)/$10/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_err, "invalid capture reference $10") != null);
     // a reference to a non-existent group errors the same way
     g_test_last_err = "";
-    try t.expect(parse("s/(a)/$2/") == null);
+    try t.expect(tp("s/(a)/$2/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_err, "invalid capture reference $2") != null);
     // ...and the \num replacement form is checked identically
     g_test_last_err = "";
-    try t.expect(parse("s/(a)/\\2/") == null);
+    try t.expect(tp("s/(a)/\\2/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_err, "invalid capture reference \\2") != null);
 }
 
 test "BUG-prxconstruct: lookahead, named groups, /s /m, POSIX classes" {
     // positive / negative lookahead are zero-width
-    try t.expectEqual(@as(usize, 1), matchId(parse("/foo(?=bar)/").?, "foobar"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/foo(?=bar)/").?, "foobaz"));
-    try t.expectEqual(@as(usize, 1), matchId(parse("/foo(?!bar)/").?, "foobaz"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/foo(?!bar)/").?, "foobar"));
-    try t.expectEqual(@as(usize, 2), matchId(parse("/a(?=b|c)/").?, "zac"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/foo(?=bar)/").?, "foobar"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/foo(?=bar)/").?, "foobaz"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/foo(?!bar)/").?, "foobaz"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/foo(?!bar)/").?, "foobar"));
+    try t.expectEqual(@as(usize, 2), tm(tp("/a(?=b|c)/").?, "zac"));
     // captures inside a positive lookahead are visible to a later backref (Perl)
-    try t.expectEqual(@as(usize, 3), matchId(parse("/(?=(ab))\\1/").?, "zzab"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/(?=(ab))\\1/").?, "zzab"));
     // a negative-lookahead probe must not leak captures into the real match
-    const nl = parse("/(?!x)(\\w)/").?;
-    try t.expectEqual(@as(usize, 1), matchId(nl, "ab"));
+    const nl = tp("/(?!x)(\\w)/").?;
+    try t.expectEqual(@as(usize, 1), tm(nl, "ab"));
     try t.expectEqualStrings("a", posn(nl, 1));
 
     // named groups number like ordinary captures (both (?<n>) and (?'n'))
-    const ng = parse("/(?<y>\\d{4})-(?'m'\\d{2})/").?;
-    try t.expectEqual(@as(usize, 4), matchId(ng, "yr 2026-07"));
+    const ng = tp("/(?<y>\\d{4})-(?'m'\\d{2})/").?;
+    try t.expectEqual(@as(usize, 4), tm(ng, "yr 2026-07"));
     try t.expectEqualStrings("2026", posn(ng, 1));
     try t.expectEqualStrings("07", posn(ng, 2));
     try t.expectEqual(@as(usize, 2), paren(ng));
 
     // /s dotall: '.' matches \n; /m multiline: ^/$ at embedded line breaks
-    try t.expectEqual(@as(usize, 1), matchId(parse("/a.b/s").?, "a\nb"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/a.b/").?, "a\nb"));
-    try t.expectEqual(@as(usize, 3), matchId(parse("/^b/m").?, "a\nb"));
-    try t.expectEqual(@as(usize, 3), matchId(parse("/c$/m").?, "abc\nd"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/^b/").?, "a\nb"));
-    try t.expectEqual(@as(usize, 0), matchId(parse("/c$/").?, "abc\nd"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/a.b/s").?, "a\nb"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/a.b/").?, "a\nb"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/^b/m").?, "a\nb"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/c$/m").?, "abc\nd"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/^b/").?, "a\nb"));
+    try t.expectEqual(@as(usize, 0), tm(tp("/c$/").?, "abc\nd"));
 
     // POSIX classes — including [[:^…]] and [^[:…:]] (complements compose)
-    try t.expectEqual(@as(usize, 3), matchId(parse("/[[:digit:]]+/").?, "ab123"));
-    try t.expectEqual(@as(usize, 3), matchId(parse("/[[:alpha:]]+/").?, "12ab"));
-    try t.expectEqual(@as(usize, 3), matchId(parse("/[[:^digit:]]+/").?, "12ab34"));
-    try t.expectEqual(@as(usize, 3), matchId(parse("/[^[:digit:]]+/").?, "12ab34"));
-    try t.expectEqual(@as(usize, 1), matchId(parse("/^[[:xdigit:]]+$/").?, "deAdBeef"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/[[:digit:]]+/").?, "ab123"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/[[:alpha:]]+/").?, "12ab"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/[[:^digit:]]+/").?, "12ab34"));
+    try t.expectEqual(@as(usize, 3), tm(tp("/[^[:digit:]]+/").?, "12ab34"));
+    try t.expectEqual(@as(usize, 1), tm(tp("/^[[:xdigit:]]+$/").?, "deAdBeef"));
 }
 
 test "BUG-prxconstruct / GAP-prxinvalidnote: invalid + unsupported fail LOUD (captured)" {
     // invalid pattern → null + a captured ERROR (GAP-prxinvalidnote)
     g_test_last_err = "";
-    try t.expect(parse("/(abc/") == null);
+    try t.expect(tp("/(abc/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_err, "unbalanced") != null);
     g_test_last_err = "";
-    try t.expect(parse("/[ab/") == null);
+    try t.expect(tp("/[ab/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_err, "unterminated") != null);
     g_test_last_err = "";
-    try t.expect(parse("/[[:nosuch:]]/") == null);
+    try t.expect(tp("/[[:nosuch:]]/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_err, "POSIX") != null);
     // a valid pattern logs nothing
     g_test_last_err = "";
-    try t.expect(parse("/a\\d/") != null);
+    try t.expect(tp("/a\\d/") != null);
     try t.expectEqualStrings("", g_test_last_err);
 
     // unsupported constructs → null + captured UNSUPPORTED (+ gap marked → exit 2)
     g_test_last_unsup = "";
-    try t.expect(parse("/(?<=a)b/") == null);
+    try t.expect(tp("/(?<=a)b/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_unsup, "lookbehind") != null);
     g_test_last_unsup = "";
-    try t.expect(parse("/(?<!a)b/") == null);
+    try t.expect(tp("/(?<!a)b/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_unsup, "lookbehind") != null);
     g_test_last_unsup = "";
-    try t.expect(parse("/a/x") == null);
+    try t.expect(tp("/a/x") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_unsup, "modifier") != null);
     g_test_last_unsup = "";
-    try t.expect(parse("/\\Acat/") == null);
+    try t.expect(tp("/\\Acat/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_unsup, "'\\A'") != null);
     g_test_last_unsup = "";
-    try t.expect(parse("/(?<n>\\d)\\k<n>/") == null);
+    try t.expect(tp("/(?<n>\\d)\\k<n>/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_unsup, "'\\k'") != null);
     diag.resetGap(); // don't leak the gap flag into the exit-code tests
 }
+
+test "a failed allocation in any PRX call is an error, never a value" {
+    // Every allocation a PRX call makes, failed in turn: each call either gives
+    // the answer an unlimited run gives or returns OutOfMemory. It never gives
+    // a missing id, a 0, a blank, an unchanged source or an earlier match.
+    var ai = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ai.deinit();
+    const out_a = ai.allocator();
+    const src = "ref 12/MAR/2001 and 07/APR/1999";
+    const Want = struct { pos: usize, d: []const u8, iso: []const u8, sub_pos: usize };
+    const want: Want = .{ .pos = 5, .d = "12", .iso = "ref 2001-MAR-12 and 1999-APR-07", .sub_pos = 5 };
+    var fail_index: usize = 0;
+    var failures: usize = 0;
+    while (fail_index < 200) : (fail_index += 1) {
+        resetPerRun();
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        g_backing = failing.allocator();
+        defer {
+            resetPerRun();
+            g_backing = oom.page;
+        }
+        const got = run: {
+            const id = (parse("/(\\d\\d)\\/([A-Z]{3})\\/(\\d{4})/") catch break :run null) orelse return error.TestUnexpectedNull;
+            const rx = lookup(id).?;
+            const pos = matchId(rx, src) catch break :run null;
+            const d = posn(rx, 1);
+            const lit = (literal("s/(\\d\\d)\\/([A-Z]{3})\\/(?!x)(\\d{4})/$3-$2-$1/") catch break :run null) orelse return error.TestUnexpectedNull;
+            const iso = change(out_a, lit, -1, src) catch break :run null;
+            const sp = substr(rx, src) catch break :run null;
+            break :run Want{ .pos = pos, .d = d, .iso = iso, .sub_pos = sp.pos };
+        };
+        if (got) |g| {
+            try t.expectEqual(want.pos, g.pos);
+            try t.expectEqualStrings(want.d, g.d);
+            try t.expectEqualStrings(want.iso, g.iso);
+            try t.expectEqual(want.sub_pos, g.sub_pos);
+        } else failures += 1;
+        if (!failing.has_induced_failure) break; // every allocation has been failed once
+    }
+    try t.expect(failures > 0);
+    try t.expect(fail_index < 200);
+}
+
+test "a pattern given as text is compiled once and starts each call fresh" {
+    resetPerRun();
+    defer resetPerRun();
+    const a = (try literal("/(b)/")).?;
+    try t.expectEqual(@as(usize, 2), try matchId(a, "abc"));
+    try t.expectEqualStrings("b", posn(a, 1));
+    // The same text is the same compiled pattern, with no earlier match.
+    const again = (try literal("/(b)/")).?;
+    try t.expect(again == a);
+    try t.expectEqualStrings("", posn(again, 1));
+    // Each call still uses an id number, so PRXPARSE's ids do not move.
+    try t.expectEqual(@as(?u32, 3), try parse("/z/"));
+    // A matched entry's buffers are reused: a second match costs no memory.
+    const slot = g_lit.get("/(b)/").?;
+    const used = slot.arena.queryCapacity();
+    for (0..1000) |_| _ = try matchId(a, "zzzzbzz");
+    try t.expectEqual(used, slot.arena.queryCapacity());
+}
+
+test "a step's end frees its patterns and keeps the id count" {
+    resetPerRun();
+    defer resetPerRun();
+    const id = (try parse("/a/")).?;
+    _ = (try literal("/b/")).?;
+    try t.expectEqual(@as(usize, 1), try matchId(lookup(id).?, "a"));
+    endStep();
+    try t.expect(g_arena == null and g_lit.count() == 0);
+    // The earlier step's id is unknown now: the caller reports an ERROR.
+    try t.expect(lookup(id) == null);
+    try t.expectEqual(@as(?u32, 3), try parse("/c/"));
+    // An id a pattern given as text used up is no PRXPARSE id either.
+    _ = (try literal("/d/")).?;
+    try t.expect(lookup(4) == null);
+}
+
+test "an entry never moves or dies while it exists" {
+    resetPerRun();
+    defer resetPerRun();
+    const id = (try parse("/(q)(\\d)/")).?;
+    const e = lookup(id).?;
+    try t.expectEqual(@as(usize, 3), try matchId(e, "abq7"));
+    // Many more PRXPARSE ids: the list grows, the entry stays where it was.
+    var buf: [32]u8 = undefined;
+    for (0..2000) |i| _ = (try parse(try std.fmt.bufPrint(&buf, "/x{d}/", .{i}))).?;
+    try t.expect(lookup(id).? == e);
+    try t.expectEqualStrings("7", posn(e, 2));
+    // A text pattern in use is the newest; a flood of new texts evicts others.
+    const keep = (try literal("/(k)/")).?;
+    for (0..3 * lit_max) |i| {
+        _ = (try literal(try std.fmt.bufPrint(&buf, "/t{d}/", .{i}))).?;
+        try t.expect((try literal("/(k)/")).? == keep); // used every time: never evicted
+        try t.expect(g_lit.count() <= lit_max);
+    }
+    try t.expectEqual(@as(usize, lit_max), g_lit.count());
+    try t.expectEqual(@as(usize, 2), try matchId(keep, "akz"));
+}
+
+/// The use-order list of cached texts is whole: every link has its way back,
+/// it holds each cached text once and nothing else, and it ends at the oldest.
+fn expectLruWhole() !void {
+    var n: usize = 0;
+    var prev: ?*LitSlot = null;
+    var cur = g_lru_newest;
+    while (cur) |slot| : (cur = slot.older) {
+        try t.expect(slot.newer == prev);
+        try t.expect(g_lit.get(slot.key) == slot);
+        prev = slot;
+        n += 1;
+        try t.expect(n <= g_lit.count());
+    }
+    try t.expect(g_lru_oldest == prev);
+    try t.expectEqual(g_lit.count(), n);
+}
+
+test "a text that fails to compile leaves the use-order list whole, below, at and past a full cache" {
+    resetPerRun();
+    defer resetPerRun();
+    var buf: [32]u8 = undefined;
+    for (0..lit_max - 1) |i| _ = (try literal(try std.fmt.bufPrint(&buf, "/v{d}/", .{i}))).?;
+    try t.expect((try literal("/(k1/")) == null); // 255 cached: nothing evicted
+    try expectLruWhole();
+    try t.expectEqual(@as(usize, lit_max - 1), g_lit.count());
+    _ = (try literal("/v255/")).?;
+    try t.expectEqual(@as(usize, lit_max), g_lit.count());
+    // 256 cached: the oldest is evicted for the new text, whose compile fails.
+    try t.expect((try literal("/(k2/")) == null);
+    try expectLruWhole();
+    try t.expectEqual(@as(usize, lit_max - 1), g_lit.count());
+    try t.expect(g_lit.get("/v0/") == null);
+    // Filling to 256 again and past it, a failed text between each valid one.
+    for (0..2 * lit_max) |i| {
+        _ = (try literal(try std.fmt.bufPrint(&buf, "/w{d}/", .{i}))).?;
+        try t.expect((try literal(try std.fmt.bufPrint(&buf, "/(k{d}/", .{i}))) == null);
+        try expectLruWhole();
+    }
+    try t.expectEqual(@as(usize, 2), try matchId((try literal("/w511/")).?, "aw511"));
+    try expectLruWhole();
+}
+
+test "a text used again becomes the newest, so the oldest is evicted, not it" {
+    resetPerRun();
+    defer resetPerRun();
+    var buf: [32]u8 = undefined;
+    for (0..lit_max) |i| _ = (try literal(try std.fmt.bufPrint(&buf, "/u{d}/", .{i}))).?;
+    _ = (try literal("/u0/")).?; // a hit: u0 is now the newest, u1 the oldest
+    try expectLruWhole();
+    try t.expectEqualStrings("/u0/", g_lru_newest.?.key);
+    try t.expectEqualStrings("/u1/", g_lru_oldest.?.key);
+    _ = (try literal("/new/")).?;
+    try expectLruWhole();
+    try t.expect(g_lit.get("/u0/") != null);
+    try t.expect(g_lit.get("/u1/") == null);
+    try t.expectEqualStrings("/new/", g_lru_newest.?.key);
+    try t.expectEqualStrings("/u0/", g_lru_newest.?.older.?.key);
+    try t.expectEqualStrings("/u2/", g_lru_oldest.?.key);
+    // Hits on the newest and the oldest keep the list whole too.
+    _ = (try literal("/new/")).?;
+    try expectLruWhole();
+    _ = (try literal("/u2/")).?;
+    try expectLruWhole();
+    try t.expectEqualStrings("/u3/", g_lru_oldest.?.key);
+}
+
+test "the setup pass's patterns work until it ends, then are dropped, their ids still used up" {
+    resetPerRun();
+    defer resetPerRun();
+    beginPrePass();
+    const id = (try parse("/(b)c/")).?;
+    const e = lookup(id).?; // usable for the rest of the setup pass
+    try t.expectEqual(@as(usize, 2), try matchId(e, "abc"));
+    try t.expectEqualStrings("b", posn(e, 1)); // its last match too
+    endPrePass();
+    try t.expect(lookup(id) == null); // after it, the number names nothing
+    try t.expectEqual(id + 1, (try parse("/x/")).?); // and stays used up
+    try t.expect(!pre_pass);
+}
+
+test "each pattern keeps its own last match" {
+    resetPerRun();
+    defer resetPerRun();
+    const a = lookup((try parse("/(b)/")).?).?;
+    const b = lookup((try parse("/(y)/")).?).?;
+    try t.expectEqual(@as(usize, 2), try matchId(a, "abc"));
+    // At another place than a's match, so a shared buffer would show.
+    try t.expectEqual(@as(usize, 3), try matchId(b, "xxy"));
+    try t.expectEqualStrings("b", posn(a, 1));
+    try t.expectEqualStrings("y", posn(b, 1));
+    // A search that finds nothing leaves the last match as it was.
+    try t.expectEqual(@as(usize, 0), try matchId(a, "zzz"));
+    try t.expectEqualStrings("b", posn(a, 1));
+}
+
+test "a match that would recurse past the stack bound is PatternTooDeep" {
+    resetPerRun();
+    defer resetPerRun();
+    const text = try t.allocator.alloc(u8, 30_000);
+    defer t.allocator.free(text);
+    @memset(text, 'a');
+    for ([_][]const u8{ "/(a*)*b/", "/^(a|b)*c/" }) |pat| {
+        const e = lookup((try parse(pat)).?).?;
+        try t.expectError(error.PatternTooDeep, matchId(e, text));
+    }
+    // A shallow match is untouched by the bound.
+    const e = lookup((try parse("/^(a|b)*c/")).?).?;
+    try t.expectEqual(@as(usize, 1), try matchId(e, "ababc"));
+}
+

@@ -18,6 +18,7 @@ const std = @import("std");
 const eval = @import("eval.zig");
 const pdv_mod = @import("pdv.zig");
 const diag = @import("diag.zig");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const format = @import("format.zig");
 const prx = @import("prx.zig");
 const dsfns = @import("dsfns.zig");
@@ -338,7 +339,7 @@ pub fn bindLibrefs(refs: []const DiskLibref) void {
 /// Same probe EXIST uses, re-exported for main's "was not replaced" rule
 /// (GAP-errgatereplaces) — a `data <libref.x>` output target is deliberately
 /// never preloaded, so the Library alone cannot answer it.
-pub fn memberOnDisk(name: []const u8) bool {
+pub fn memberOnDisk(name: []const u8) error{OutOfMemory}!bool {
     return dsfns.onDisk(name);
 }
 
@@ -355,11 +356,8 @@ pub const VarVal = struct {
     /// `zig build test` step; page_allocator's 4KB floor hurts the &&vart_&i
     /// macro-array idiom — thousands of small live vars). SmpAllocator comptime-
     /// asserts a threaded target, so the single-threaded wasm build uses
-    /// wasm_allocator (also recycling).
-    const alloc = if (@import("builtin").target.cpu.arch.isWasm())
-        std.heap.wasm_allocator
-    else
-        std.heap.smp_allocator;
+    /// wasm_allocator (also recycling). `oom.general` is that choice, wrapped.
+    const alloc = oom.general;
     pub fn set(v: *VarVal, bytes: []const u8) error{OutOfMemory}!void {
         if (bytes.len > v.buf.len) {
             const cap = @max(bytes.len, v.buf.len * 2, 64);
@@ -414,11 +412,16 @@ pub var sysparm_text: []const u8 = "";
 /// open-handle table and HASHING_* digest table all hold pointers into a prior
 /// run's freed arenas — a stale 1-based handle must die, not dangle. Mirrors
 /// format.clearUserFormats; interpret() calls this at every run start.
+/// The end of a DATA step: free what the step's PRX calls compiled.
+pub fn endStep() void {
+    prx.endStep();
+}
+
 pub fn resetPerRun() void {
     prx.resetPerRun();
     dsfns.resetPerRun();
     sysparm_text = "";
-    const ga = std.heap.page_allocator;
+    const ga = oom.page;
     for (hashing_table.items) |*c| {
         ga.free(c.method);
         if (c.key) |k| ga.free(k);
@@ -486,36 +489,40 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
     // ── PRX (Perl regex): PRXPARSE compiles → id; the rest take an id or a literal
     if (eqi(name, "prxparse")) {
         if (args.len != 1) return badArity(ev, name, "1", args.len);
-        return if (prx.parse(try toStr(ev, args[0]))) |id| .{ .num = @floatFromInt(id) } else Value.missing;
+        const id = prx.parse(try toStr(ev, args[0])) catch |e| return prxFail(ev, name, e);
+        return if (id) |n| .{ .num = @floatFromInt(n) } else Value.missing;
     }
     if (eqi(name, "prxmatch")) {
         if (args.len != 2) return badArity(ev, name, "2", args.len);
-        const id = prxId(args[0]) orelse return Value.missing;
-        return .{ .num = @floatFromInt(prx.matchId(id, try toStr(ev, args[1]))) };
+        const src = try toStr(ev, args[1]);
+        const rx = (try prxId(ev, name, args[0])) orelse return Value.missing;
+        return .{ .num = @floatFromInt(prx.matchId(rx, src) catch |e| return prxFail(ev, name, e)) };
     }
     if (eqi(name, "prxchange")) {
         if (args.len != 3) return badArity(ev, name, "3", args.len);
-        const id = prxId(args[0]) orelse return Value.missing;
         const times: i64 = @intFromFloat(@trunc(toNum(args[1])));
-        return .{ .str = try prx.change(ev.arena, id, times, try toStr(ev, args[2])) };
+        const src = try toStr(ev, args[2]);
+        const rx = (try prxId(ev, name, args[0])) orelse return Value.missing;
+        return .{ .str = prx.change(ev.arena, rx, times, src) catch |e| return prxFail(ev, name, e) };
     }
     if (eqi(name, "prxposn")) {
         if (args.len < 2 or args.len > 3) return badArity(ev, name, "2 or 3", args.len);
-        const id = prxId(args[0]) orelse return Value.missing;
         const n: usize = @intFromFloat(@trunc(toNum(args[1])));
-        if (args.len == 3) _ = prx.matchId(id, try toStr(ev, args[2])); // populate from this source
-        return .{ .str = try ev.arena.dupe(u8, prx.posn(id, n)) };
+        const src: ?[]const u8 = if (args.len == 3) try toStr(ev, args[2]) else null;
+        const rx = (try prxId(ev, name, args[0])) orelse return Value.missing;
+        if (src) |sv| _ = prx.matchId(rx, sv) catch |e| return prxFail(ev, name, e); // populate from this source
+        return .{ .str = try ev.arena.dupe(u8, prx.posn(rx, n)) };
     }
     if (eqi(name, "prxparen")) {
         if (args.len != 1) return badArity(ev, name, "1", args.len);
-        const id = prxId(args[0]) orelse return Value.missing;
-        return .{ .num = @floatFromInt(prx.paren(id)) };
+        const rx = (try prxId(ev, name, args[0])) orelse return Value.missing;
+        return .{ .num = @floatFromInt(prx.paren(rx)) };
     }
 
     // ── SCL dataset access: OPEN → dsid, then FETCH/GETVAR read the current row
     if (eqi(name, "open")) {
         if (args.len < 1) return badArity(ev, name, "1 or 2", args.len);
-        return .{ .num = dsfns.open(try toStr(ev, args[0])) }; // mode arg (args[1]) ignored — read-only
+        return .{ .num = try dsfns.open(try toStr(ev, args[0])) }; // mode arg (args[1]) ignored — read-only
     }
     if (eqi(name, "exist")) {
         if (args.len < 1 or args.len > 2) return badArity(ev, name, "1 or 2", args.len);
@@ -526,7 +533,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
             const ty = std.mem.trim(u8, try toStr(ev, args[1]), " ");
             if (ty.len != 0 and !eqi(ty, "data")) return .{ .num = 0 };
         }
-        return .{ .num = dsfns.exist(try toStr(ev, args[0])) };
+        return .{ .num = try dsfns.exist(try toStr(ev, args[0])) };
     }
     if (eqi(name, "fileexist")) {
         // FILEEXIST(physical-name): 1 when the external file exists, else 0
@@ -649,7 +656,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
     }
     if (eqi(name, "dsname")) {
         if (args.len != 1) return badArity(ev, name, "1", args.len);
-        return .{ .str = try ev.arena.dupe(u8, dsfns.dsname(toNum(args[0]))) };
+        return .{ .str = try dsfns.dsname(ev.arena, toNum(args[0])) };
     }
 
     // ── streaming (running) digest: HASHING_INIT → integer handle; HASHING_PART
@@ -667,9 +674,9 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
         const method = try toStr(ev, args[0]);
         var probe: [64]u8 = undefined;
         if (hashDigest(method, "", &probe) == null) return Value.missing; // unknown method
-        const ga = std.heap.page_allocator;
-        const m = ga.dupe(u8, method) catch return Value.missing; // outlives the arena
-        hashing_table.append(ga, .{ .method = m, .buf = .empty }) catch return Value.missing;
+        const ga = oom.page;
+        const m = try ga.dupe(u8, method); // outlives the arena
+        try hashing_table.append(ga, .{ .method = m, .buf = .empty });
         return .{ .num = @floatFromInt(hashing_table.items.len) }; // 1-based handle
     }
     if (eqi(name, "hashing_hmac_init")) { // HASHING_HMAC_INIT(method, key) → handle
@@ -677,16 +684,16 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
         const method = try toStr(ev, args[0]);
         var probe: [64]u8 = undefined;
         if (hmacDigest(method, "", "", &probe) == null) return Value.missing; // unknown method
-        const ga = std.heap.page_allocator;
-        const m = ga.dupe(u8, method) catch return Value.missing;
-        const k = ga.dupe(u8, try toStr(ev, args[1])) catch return Value.missing;
-        hashing_table.append(ga, .{ .method = m, .buf = .empty, .key = k }) catch return Value.missing;
+        const ga = oom.page;
+        const m = try ga.dupe(u8, method);
+        const k = try ga.dupe(u8, try toStr(ev, args[1]));
+        try hashing_table.append(ga, .{ .method = m, .buf = .empty, .key = k });
         return .{ .num = @floatFromInt(hashing_table.items.len) };
     }
     if (eqi(name, "hashing_part")) { // HASHING_PART(handle, data [,data…]) → rc 0
         if (args.len < 2) return badArity(ev, name, "2 or more", args.len);
         const ctx = hashingCtx(args[0]) orelse return Value.missing;
-        for (args[1..]) |a| ctx.buf.appendSlice(std.heap.page_allocator, try toStr(ev, a)) catch return Value.missing;
+        for (args[1..]) |a| try ctx.buf.appendSlice(oom.page, try toStr(ev, a));
         return .{ .num = 0 };
     }
     if (eqi(name, "hashing_term")) { // HASHING_TERM(handle) → final hex digest (HMAC if keyed)
@@ -896,7 +903,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
         if (args.len != 1) return badArity(ev, name, "1", args.len);
         // LAG passes the Value through unchanged — a char lag returns the prior
         // row's string, a numeric lag the prior number (BUG-lagchar).
-        return lagFifo(ev, name, n, args[0]);
+        return try lagFifo(ev, name, n, args[0]);
     }
     if (queueDepth(name, "dif")) |n| {
         if (args.len != 1) return badArity(ev, name, "1", args.len);
@@ -908,7 +915,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
         // stays benign (silent there too).
         if (args[0] == .str and isMiss(x) and std.mem.trim(u8, args[0].str, " ").len != 0)
             try ev.setError();
-        const prev = toNum(lagFifo(ev, name, n, numVal(x))); // separate FIFO from LAG
+        const prev = toNum(try lagFifo(ev, name, n, numVal(x))); // separate FIFO from LAG
         return if (isMiss(x) or isMiss(prev)) Value.missing else numVal(x - prev);
     }
 
@@ -3704,11 +3711,13 @@ fn queueDepth(name: []const u8, prefix: []const u8) ?usize {
 /// published, so the stream is reproducible and uniform-distributed yet may not
 /// bit-match SAS's exact sequence. seed≤0 (SAS: clock) → a fixed seed (deterministic).
 pub fn nextUniform(ev: *eval.Evaluator, seed: f64) f64 {
-    const gop = ev.lag.getOrPut(ev.stateArena(), "\x00rngstream") catch return 0.5;
+    // A leaf with 30-odd callers that return plain numbers: a failed allocation
+    // (only possible on a stream's first draw) ends the run, never a made-up draw.
+    const gop = ev.lag.getOrPut(ev.stateArena(), "\x00rngstream") catch oom.unrecoverable();
     if (!gop.found_existing) {
         gop.value_ptr.* = .empty;
         const s0: i64 = if (seed > 0 and seed < 2147483647) (toInt(seed) orelse 1) else 1;
-        gop.value_ptr.append(ev.stateArena(), .{ .num = @floatFromInt(s0) }) catch {}; // the shared FIFO holds Value now
+        gop.value_ptr.append(ev.stateArena(), .{ .num = @floatFromInt(s0) }) catch oom.unrecoverable(); // the shared FIFO holds Value now
     }
     const state = gop.value_ptr;
     const x: u64 = @intFromFloat(state.items[0].num);
@@ -3782,7 +3791,7 @@ pub fn nextRandUniform(ev: *eval.Evaluator) f64 {
             seed = @intFromFloat(@min(iv.items[0].num, 4294967295.0));
         }
     }
-    const gop = ev.lag.getOrPut(ev.stateArena(), "\x00mtstream") catch return 0.5;
+    const gop = ev.lag.getOrPut(ev.stateArena(), "\x00mtstream") catch oom.unrecoverable(); // as nextUniform
     const st = gop.value_ptr;
     var mt: [MT_N]u32 = undefined;
     var mti: usize = MT_N;
@@ -3791,9 +3800,9 @@ pub fn nextRandUniform(ev: *eval.Evaluator) f64 {
     if (fresh) {
         mtSeed(&mt, seed);
         st.* = .empty;
-        st.append(ev.stateArena(), .{ .num = @floatFromInt(seed) }) catch return 0.5;
-        st.append(ev.stateArena(), .{ .num = @floatFromInt(mti) }) catch return 0.5;
-        for (mt) |w| st.append(ev.stateArena(), .{ .num = @floatFromInt(w) }) catch return 0.5;
+        st.append(ev.stateArena(), .{ .num = @floatFromInt(seed) }) catch oom.unrecoverable();
+        st.append(ev.stateArena(), .{ .num = @floatFromInt(mti) }) catch oom.unrecoverable();
+        for (mt) |w| st.append(ev.stateArena(), .{ .num = @floatFromInt(w) }) catch oom.unrecoverable();
     } else {
         mti = @intFromFloat(st.items[1].num);
         for (&mt, 0..) |*w, i| w.* = @intFromFloat(st.items[2 + i].num);
@@ -3835,9 +3844,9 @@ pub fn drawGamma(ev: *eval.Evaluator, seed: f64, mt: bool, a: f64) f64 {
     }
 }
 
-fn lagFifo(ev: *eval.Evaluator, name: []const u8, n: usize, v: Value) Value {
-    const key = std.fmt.allocPrint(ev.stateArena(), "{x}", .{@intFromPtr(name.ptr)}) catch return Value.missing;
-    const gop = ev.lag.getOrPut(ev.stateArena(), key) catch return Value.missing;
+fn lagFifo(ev: *eval.Evaluator, name: []const u8, n: usize, v: Value) error{OutOfMemory}!Value {
+    const key = try std.fmt.allocPrint(ev.stateArena(), "{x}", .{@intFromPtr(name.ptr)});
+    const gop = try ev.lag.getOrPut(ev.stateArena(), key);
     if (!gop.found_existing) gop.value_ptr.* = .empty;
     const fifo = gop.value_ptr;
     // Before the queue fills (the first n obs) there is no prior value: a CHARACTER
@@ -3850,10 +3859,10 @@ fn lagFifo(ev: *eval.Evaluator, name: []const u8, n: usize, v: Value) Value {
     // overwritten each iteration (and may point into the per-row scratch,
     // BUG-datastepoom), so the FIFO must own its bytes to hand them back later.
     const stored: Value = switch (v) {
-        .str => |s| .{ .str = ev.stateArena().dupe(u8, s) catch s },
+        .str => |s| .{ .str = try ev.stateArena().dupe(u8, s) },
         .num => v,
     };
-    fifo.append(ev.stateArena(), stored) catch {};
+    try fifo.append(ev.stateArena(), stored);
     if (fifo.items.len > n) _ = fifo.orderedRemove(0);
     return result;
 }
@@ -3984,13 +3993,63 @@ pub fn badArity(ev: *eval.Evaluator, name: []const u8, expected: []const u8, got
     return e;
 }
 
-/// A PRX regex handle: a numeric id from PRXPARSE, or a literal pattern compiled
-/// on the fly. Null when a string pattern fails to compile.
-fn prxId(v: Value) ?u32 {
+/// Resolve a PRX function's pattern argument, after every other argument has
+/// been read: a number is a PRXPARSE id of this step, a string is compiled on
+/// first use (prx.literal). Null for a missing id or one below 1 (the result is
+/// missing, as before). An id no pattern of this step has (never given, used up
+/// by a pattern given as text, or an earlier step's) is an ERROR that stops the
+/// step: answering "no match" for it would be a wrong value at exit 0.
+pub fn prxId(ev: *eval.Evaluator, name: []const u8, v: Value) eval.Error!?*prx.Entry {
     return switch (v) {
-        .num => |x| if (isMiss(x) or x < 1) null else @intFromFloat(@trunc(x)),
-        .str => |s| prx.parse(s),
+        .num => |x| if (isMiss(x) or x < 1) null else prx.lookup(@intFromFloat(@min(@trunc(x), 4294967295.0))) orelse {
+            var ub: [32]u8 = undefined;
+            const e = ev.diags.fail(error.ExecError, 0, "Argument 1 to the {s} function is not a valid regular expression id: {d}.", .{ upperName(&ub, name), x });
+            ev.setError() catch {};
+            return e;
+        },
+        .str => |s| prx.literal(s) catch |e| return prxFail(ev, name, e),
     };
+}
+
+/// A PRX failure that is not a value: OutOfMemory goes on as itself; a match
+/// past the engine's stack bound is an ERROR that stops the step.
+pub fn prxFail(ev: *eval.Evaluator, name: []const u8, e: prx.Error) eval.Error {
+    switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooDeep => {
+            var ub: [32]u8 = undefined;
+            const r = ev.diags.fail(error.ExecError, 0, "The {s} regular expression is too deep to match: the match needs more stack than opensas allows.", .{upperName(&ub, name)});
+            ev.setError() catch {};
+            return r;
+        },
+    }
+}
+
+fn upperName(buf: *[32]u8, name: []const u8) []const u8 {
+    const n = @min(name.len, buf.len);
+    return std.ascii.upperString(buf[0..n], name[0..n]);
+}
+
+/// Make PRXPARSE ids for the whole run (true) or for the running step (false);
+/// returns the previous setting. %SYSFUNC in open code sets it: no step made
+/// that id, so every step may use it.
+/// Mark the run's setup pass, whose expanded text is thrown away: the
+/// patterns its PRXPARSE makes work until it ends, then are dropped, their
+/// id numbers still used up.
+pub fn setPrxPrePass(on: bool) void {
+    if (on) prx.beginPrePass() else prx.endPrePass();
+}
+
+pub fn setPrxRunScope(on: bool) bool {
+    const was = prx.run_scope;
+    prx.run_scope = on;
+    return was;
+}
+
+/// How deep (bytes of stack) a PRX match may recurse; the CLI sets it from the
+/// interpreter thread's stack size.
+pub fn setRegexStackLimit(bytes: usize) void {
+    prx.stack_limit = bytes;
 }
 
 // ── date/time internals ──────────────────────────────────────────────────────

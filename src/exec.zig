@@ -25,6 +25,7 @@ const std = @import("std");
 const Io = std.Io;
 const ast = @import("ast.zig");
 const diag = @import("diag.zig");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const Value = @import("value.zig").Value;
 const pdv_mod = @import("pdv.zig");
 const Pdv = pdv_mod.Pdv;
@@ -851,6 +852,9 @@ pub const Executor = struct {
     /// single target (BUG-multioutput).
     extra_outs: []const *Dataset = &.{},
     hashes: std.ArrayList(*HashObject) = .empty, // `declare hash …` objects, live for the step
+    // The hash objects and their entries, freed when the step ends (endStep):
+    // the run's arena would keep every finished step's hash to the end.
+    hash_arena: ?std.heap.ArenaAllocator = null,
     declared: []const DeclVar = &.{}, // `length` variables, in declaration order (fixes column order)
     n_iter: usize = 0, // `_N_` automatic iteration counter
     // `_INFILE_` was referenced this step (BUG-infilebufvar): maybeNoteUninit
@@ -884,6 +888,19 @@ pub const Executor = struct {
     }
 
     /// Execute one DATA step, filling `out` with its observations.
+    fn hashArena(self: *Executor) std.mem.Allocator {
+        if (self.hash_arena == null) self.hash_arena = std.heap.ArenaAllocator.init(oom.page);
+        return self.hash_arena.?.allocator();
+    }
+
+    /// The step has ended: free its hash objects. What a step leaves behind
+    /// (its output data sets, macro variables, the log) is copied out of them.
+    pub fn endStep(self: *Executor) void {
+        self.hashes = .empty;
+        if (self.hash_arena) |*ar| ar.deinit();
+        self.hash_arena = null;
+    }
+
     pub fn run(self: *Executor, program: ast.Program, out: *Dataset) Error!void {
         self.cur_out = out;
         self.lib.var_labels.clearRetainingCapacity(); // labels are per-step (like self.formats)
@@ -1211,8 +1228,8 @@ pub const Executor = struct {
         // scratch (double buffer — nothing accumulates), lag/RNG state lives in
         // ev.state_arena, hash entries dupe into the run arena at add/replace.
         var scratch: [2]std.heap.ArenaAllocator = .{
-            std.heap.ArenaAllocator.init(std.heap.page_allocator),
-            std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            std.heap.ArenaAllocator.init(oom.page),
+            std.heap.ArenaAllocator.init(oom.page),
         };
         defer for (&scratch) |*s| s.deinit();
         var cur: usize = 0;
@@ -5577,12 +5594,22 @@ pub const Executor = struct {
         if (c.args[0] == .variable) try self.pdv.set(c.args[0].variable, .{ .num = @floatFromInt(st) });
     }
 
-    /// Resolve a PRX argument to a compiled pattern id: a number is the id, a
-    /// string is compiled on the spot.
-    fn prxIdOf(v: Value) ?u32 {
+    /// Resolve a CALL PRX routine's pattern argument, by the PRX functions'
+    /// rules (fns.prxId). A routine resolves it twice: when the argument is
+    /// evaluated (`prxFirst`: SAS reads arguments left to right, so an invalid
+    /// pattern or id stops before the later arguments run, and a text pattern
+    /// uses up its id number before a PRXPARSE in a later argument), and again
+    /// after every other argument (`prxIdOf`), whose result is the one used.
+    /// No pointer into the registry is held across an evaluation, which can
+    /// add patterns or evict a text pattern.
+    fn prxFirst(self: *Executor, name: []const u8, v: Value) Error!bool {
+        return (try fns.prxId(self.ev, name, v)) != null;
+    }
+
+    fn prxIdOf(self: *Executor, name: []const u8, v: Value) Error!?*prx.Entry {
         return switch (v) {
-            .num => |x| if (!(x >= 1)) null else @intFromFloat(@trunc(x)),
-            .str => |str| prx.parse(str),
+            .num => fns.prxId(self.ev, name, v),
+            .str => |str| prx.literalAgain(str) catch |e| return fns.prxFail(self.ev, name, e),
         };
     }
 
@@ -5590,10 +5617,12 @@ pub const Executor = struct {
     /// 3-arg form edits `source` in place; 4+-arg writes the result into `result`.
     fn callPrxchange(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
+        const rv = try self.ev.eval(&c.args[0]);
+        if (!try self.prxFirst(c.name, rv)) return;
         const times: i64 = @intFromFloat(@trunc(toF64(try self.ev.eval(&c.args[1]))));
         const src = try self.callArgStr(c.args[2]);
-        const out = prx.change(self.arena, id, times, src) catch return;
+        const rx = (try self.prxIdOf(c.name, rv)) orelse return;
+        const out = prx.change(self.arena, rx, times, src) catch |e| return fns.prxFail(self.ev, c.name, e);
         const dst = if (c.args.len >= 4) c.args[3] else c.args[2];
         if (dst == .variable) try self.pdv.set(dst.variable, .{ .str = out });
         if (c.args.len >= 5 and c.args[4] == .variable)
@@ -5604,13 +5633,15 @@ pub const Executor = struct {
     /// source[start..stop] → position/length (0/0 if none); `start` advances past it.
     fn callPrxnext(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 6) return;
-        const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
+        const rv = try self.ev.eval(&c.args[0]);
+        if (!try self.prxFirst(c.name, rv)) return;
         const sv = toF64(try self.ev.eval(&c.args[1]));
         const start: usize = if (sv < 1) 1 else @intFromFloat(@trunc(sv));
         const tv = toF64(try self.ev.eval(&c.args[2]));
         const stop: usize = if (tv < 0) 0 else @intFromFloat(@trunc(tv));
         const src = try self.callArgStr(c.args[3]);
-        const sp = prx.next(id, src, start, stop);
+        const rx = (try self.prxIdOf(c.name, rv)) orelse return;
+        const sp = prx.next(rx, src, start, stop) catch |e| return fns.prxFail(self.ev, c.name, e);
         if (c.args[4] == .variable) try self.pdv.set(c.args[4].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args[5] == .variable) try self.pdv.set(c.args[5].variable, .{ .num = @floatFromInt(sp.len) });
         if (c.args[1] == .variable) {
@@ -5623,10 +5654,12 @@ pub const Executor = struct {
     /// from the last match (0/0 if it didn't match).
     fn callPrxposn(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
+        const rv = try self.ev.eval(&c.args[0]);
+        if (!try self.prxFirst(c.name, rv)) return;
         const nv = toF64(try self.ev.eval(&c.args[1]));
         const n: usize = if (nv < 0) 0 else @intFromFloat(@trunc(nv));
-        const sp = prx.posnSpan(id, n);
+        const rx = (try self.prxIdOf(c.name, rv)) orelse return;
+        const sp = prx.posnSpan(rx, n);
         if (c.args[2] == .variable) try self.pdv.set(c.args[2].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args.len >= 4 and c.args[3] == .variable)
             try self.pdv.set(c.args[3].variable, .{ .num = @floatFromInt(sp.len) });
@@ -5636,9 +5669,11 @@ pub const Executor = struct {
     /// → 1-based position (0 if none) and length.
     fn callPrxsubstr(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 3) return;
-        const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
+        const rv = try self.ev.eval(&c.args[0]);
+        if (!try self.prxFirst(c.name, rv)) return;
         const src = try self.callArgStr(c.args[1]);
-        const sp = prx.substr(id, src);
+        const rx = (try self.prxIdOf(c.name, rv)) orelse return;
+        const sp = prx.substr(rx, src) catch |e| return fns.prxFail(self.ev, c.name, e);
         if (c.args[2] == .variable) try self.pdv.set(c.args[2].variable, .{ .num = @floatFromInt(sp.pos) });
         if (c.args.len >= 4 and c.args[3] == .variable)
             try self.pdv.set(c.args[3].variable, .{ .num = @floatFromInt(sp.len) });
@@ -5647,7 +5682,9 @@ pub const Executor = struct {
     /// CALL PRXFREE(rx): release the compiled pattern and set the id variable missing.
     fn callPrxfree(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 1) return;
-        if (prxIdOf(try self.ev.eval(&c.args[0]))) |id| prx.free(id);
+        // One resolve, by the functions' rules: a text pattern uses up its id
+        // number here as it always did.
+        if (try fns.prxId(self.ev, c.name, try self.ev.eval(&c.args[0]))) |rx| prx.free(rx);
         if (c.args[0] == .variable) try self.pdv.set(c.args[0].variable, Value.missing);
     }
 
@@ -5830,7 +5867,7 @@ pub const Executor = struct {
         const n: usize = combN(nf);
         const k: usize = combN(kf);
         if (k == 0 or k > n or c.args.len < 2 + k) return;
-        const seq = revolvingDoor(self.arena, n, k) catch return;
+        const seq = try revolvingDoor(self.arena, n, k);
         const asc = comptime std.sort.asc(usize);
         var pos: usize = 0;
         if (toF64(try self.ev.eval(&c.args[2])) >= 1) {
@@ -6352,9 +6389,9 @@ pub const Executor = struct {
         // the existing object (idempotent), so `declare hash h;` followed by
         // `h = _new_ hash(ordered:'a');` picks the options up (GAP-hashnew).
         const h = self.findHash(d.name) orelse blk: {
-            const nh = try self.arena.create(HashObject);
+            const nh = try self.hashArena().create(HashObject);
             nh.* = .{ .name = d.name };
-            try self.hashes.append(self.arena, nh);
+            try self.hashes.append(self.hashArena(), nh);
             break :blk nh;
         };
         // Whitelist the constructor tags SAS defines (BUG-hashunknownarg): a
@@ -6682,7 +6719,7 @@ pub const Executor = struct {
             return self.diags.fail(error.ExecError, 0, "hash dataset {s} not found", .{src});
         for (0..ds.rowCount()) |ri| {
             const row = ds.row(ri);
-            const kv = try self.arena.alloc(Value, h.keys.items.len);
+            const kv = try self.hashArena().alloc(Value, h.keys.items.len);
             for (h.keys.items, 0..) |k, j| kv[j] = colVal(ds, row, k);
             const dup: ?usize = if (h.multidata) null else h.index.getContext(kv, .{});
             if (dup != null) switch (h.duplicate) {
@@ -6699,14 +6736,14 @@ pub const Executor = struct {
                 },
                 .replace => {}, // duplicate:'r' — fall through, overwrite below
             };
-            const dv = try self.arena.alloc(Value, h.datas.items.len);
+            const dv = try self.hashArena().alloc(Value, h.datas.items.len);
             for (h.datas.items, 0..) |dnm, j| dv[j] = colVal(ds, row, dnm);
             if (dup) |slot| { // duplicate:'r' → LAST record wins
                 h.entries.items[slot].datavals = dv;
                 continue;
             }
-            try h.entries.append(self.arena, .{ .keyvals = kv, .datavals = dv });
-            const gop = try h.index.getOrPutContext(self.arena, kv, .{});
+            try h.entries.append(self.hashArena(), .{ .keyvals = kv, .datavals = dv });
+            const gop = try h.index.getOrPutContext(self.hashArena(), kv, .{});
             if (!gop.found_existing) gop.value_ptr.* = h.entries.items.len - 1; // keep FIRST slot per key
         }
     }
@@ -6720,7 +6757,7 @@ pub const Executor = struct {
         for (h.entries.items, 0..) |e, i| {
             // multidata hashes hold several entries per key — keep the FIRST slot
             // so find() still returns the key's first record (BUG-hashmultidata).
-            const gop = try h.index.getOrPutContext(self.arena, e.keyvals, .{});
+            const gop = try h.index.getOrPutContext(self.hashArena(), e.keyvals, .{});
             if (!gop.found_existing) gop.value_ptr.* = i;
         }
     }
@@ -6756,17 +6793,17 @@ pub const Executor = struct {
                             dup = true;
                             break;
                         };
-                        if (!dup) try list.append(self.arena, c.name);
+                        if (!dup) try list.append(self.hashArena(), c.name);
                     }
                     continue;
                 };
                 for (self.pdv.vars.items) |v| {
                     if (isByFlag(v.name) or eqi(v.name, "_n_") or eqi(v.name, "_error_") or eqi(v.name, "_iorc_") or eqi(v.name, "_setobs_") or eqi(v.name, "_infile_")) continue;
-                    try list.append(self.arena, v.name);
+                    try list.append(self.hashArena(), v.name);
                 }
                 continue;
             }
-            try list.append(self.arena, try self.argName(arg));
+            try list.append(self.hashArena(), try self.argName(arg));
         }
     }
 
@@ -6800,9 +6837,11 @@ pub const Executor = struct {
         // ORDINARY scalar, `vars` is clean, evaluation proceeds, and the rc-1
         // guard correctly speaks instead.
         if (eqi(want, "data")) try self.hashRejectNestedData(vars);
+        // The list lives for one call (a stored entry copies it: dupeVals), so it
+        // goes in the evaluator's arena, the row's scratch while rows run.
         var out: std.ArrayList(Value) = .empty;
         for (args) |arg| {
-            if (arg.name) |nm| if (eqi(nm, want)) try out.append(self.arena, try self.ev.eval(arg.value));
+            if (arg.name) |nm| if (eqi(nm, want)) try out.append(self.ev.arena, try self.ev.eval(arg.value));
         }
         // BUG-hashoutputkeys-crash: an explicit key:/data: tag list must match the
         // defined variable count. A SHORT list left trailing entry cells
@@ -6824,7 +6863,7 @@ pub const Executor = struct {
         // reads the defined variables' own PDV values, matching by construction.
         if (out.items.len != 0) for (out.items, 0..) |v, i| try self.hashArgTypeCheck(h, vars[i], v, want);
         if (out.items.len == 0) {
-            for (vars) |v| try out.append(self.arena, self.pdv.get(v) orelse Value.missing);
+            for (vars) |v| try out.append(self.ev.arena, self.pdv.get(v) orelse Value.missing);
         }
         return out.items;
     }
@@ -6878,10 +6917,10 @@ pub const Executor = struct {
         };
         const dv = try self.collectArgs(h, h.datas.items, args, "data");
         const owned_kv = try self.dupeVals(kv); // index key must own its bytes (see dupeVals)
-        try h.entries.append(self.arena, .{ .keyvals = owned_kv, .datavals = try self.dupeVals(dv) });
+        try h.entries.append(self.hashArena(), .{ .keyvals = owned_kv, .datavals = try self.dupeVals(dv) });
         // The index keeps the FIRST slot per key: find() returns the first record,
         // find_next() walks the later ones (single-data keys are unique anyway).
-        const gop = try h.index.getOrPutContext(self.arena, owned_kv, .{});
+        const gop = try h.index.getOrPutContext(self.hashArena(), owned_kv, .{});
         if (!gop.found_existing) gop.value_ptr.* = h.entries.items.len - 1;
         return 0;
     }
@@ -6890,10 +6929,10 @@ pub const Executor = struct {
     /// cell slices, which live in the per-iteration scratch and are gone after
     /// the row boundary (BUG-datastepoom).
     fn dupeVals(self: *Executor, vals: []const Value) Error![]const Value {
-        const out = try self.arena.alloc(Value, vals.len);
+        const out = try self.hashArena().alloc(Value, vals.len);
         for (vals, 0..) |v, i| out[i] = switch (v) {
             .num => v,
-            .str => |s| .{ .str = try self.arena.dupe(u8, s) },
+            .str => |s| .{ .str = try self.hashArena().dupe(u8, s) },
         };
         return out;
     }
@@ -6908,8 +6947,8 @@ pub const Executor = struct {
             return 0;
         }
         const owned_kv = try self.dupeVals(kv);
-        try h.entries.append(self.arena, .{ .keyvals = owned_kv, .datavals = dv });
-        try h.index.putContext(self.arena, owned_kv, h.entries.items.len - 1, .{});
+        try h.entries.append(self.hashArena(), .{ .keyvals = owned_kv, .datavals = dv });
+        try h.index.putContext(self.hashArena(), owned_kv, h.entries.items.len - 1, .{});
         return 0;
     }
 
@@ -7758,7 +7797,7 @@ pub const Executor = struct {
             .str => |x| x,
             .num => |x| try format.bestNum(self.arena, x),
         };
-        return justifyField(self.arena, s, al) catch s;
+        return justifyField(self.arena, s, al);
     }
 
     /// Re-justify a width-padded field: trim the blanks, repad on the requested side
@@ -7882,6 +7921,10 @@ pub const Executor = struct {
 
     fn output(self: *Executor, out: *Dataset) Error!void {
         if (out.columns.items.len == 0) try self.seedSchema(out);
+        // `data _null_;` writes no observation. Its dataset is never registered
+        // (main.zig skips the commit), so a row kept here was memory held to
+        // the end of the run: one row per iteration of every _null_ step.
+        if (std.ascii.eqlIgnoreCase(out.name, "_null_")) return;
         try io.snapshot(out, self.pdv);
     }
 
@@ -10631,7 +10674,7 @@ test "CALL LABEL(dsid, n, out) writes the variable's label via the SCL registry"
     try ds.appendRow(&.{.{ .num = 5 }});
     try f.lib.put("t", ds);
     dsfns.bind(&f.lib);
-    const id = dsfns.open("work.t");
+    const id = try dsfns.open("work.t");
     try t.expect(id >= 1);
 
     _ = try f.pdv.define("lbl", .char);
@@ -10913,12 +10956,13 @@ test "BUG-multiinfilelastwins: two INFILEs keep independent cursors; EOF on the 
     f.prime();
     var x = f.exec();
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const fa = "/tmp/opensas_multiinfile_fa.txt";
-    const fb = "/tmp/opensas_multiinfile_fb.txt";
+    // The test's own folder, so two test runs at once do not share the files.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fa = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/fa.txt", .{tmp.sub_path});
+    const fb = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/fb.txt", .{tmp.sub_path});
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = fa, .data = "a1 1\na2 2\na3 3\n" });
-    defer Io.Dir.cwd().deleteFile(io_, fa) catch {};
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = fb, .data = "b1 10\nb2 20\nb3 30\nb4 40\nb5 50\n" });
-    defer Io.Dir.cwd().deleteFile(io_, fb) catch {};
     x.io = io_;
 
     const items_a = [_]ast.InputItem{ .{ .name = "aname", .type = .char }, .{ .name = "ax", .type = .num } };
@@ -11912,14 +11956,16 @@ test "PERF-infilecap: INFILE streams a >1 MiB external file — no size cap, eve
     // does not exist" for a file that EXISTS.
     const io_ = std.Io.Threaded.global_single_threaded.io();
     const n_rows: usize = 200_000;
-    const path = "/tmp/opensas_perf_infilecap_big.csv";
+    // The test's own folder, so two test runs at once do not share the file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/big.csv", .{tmp.sub_path});
     {
         var w: std.Io.Writer.Allocating = .init(f.a());
         var i: usize = 1;
         while (i <= n_rows) : (i += 1) try w.writer.print("{d},{d}\n", .{ i, i * 10 });
         try Io.Dir.cwd().writeFile(io_, .{ .sub_path = path, .data = w.written() });
     }
-    defer Io.Dir.cwd().deleteFile(io_, path) catch {};
 
     x.io = io_;
     x.infile = .{ .path = path, .dlm = ",", .dsd = true, .overflow = .truncover };
@@ -11956,7 +12002,10 @@ test "INFILE reads a record of any length whole: just under, at and past the 256
     // record sits between each pair; a CR before a line feed is taken off; the
     // last record ends the file with no line feed.
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const path = "/tmp/opensas_infile_long_records.dat";
+    // The test's own folder, so two test runs at once do not share the file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/long_records.dat", .{tmp.sub_path});
     const sizes = [_]usize{ 262_143, 262_144, 262_145, 1 << 20, 8 << 20, 300_000 };
     const a = f.a();
     var want: std.ArrayList([]const u8) = .empty;
@@ -11977,7 +12026,6 @@ test "INFILE reads a record of any length whole: just under, at and past the 256
         }
         try Io.Dir.cwd().writeFile(io_, .{ .sub_path = path, .data = w.written() });
     }
-    defer Io.Dir.cwd().deleteFile(io_, path) catch {};
 
     x.io = io_;
     const got = try x.readInfileLines(.{ .path = path });
