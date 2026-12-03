@@ -200,13 +200,20 @@ fn cliMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map
 /// and no shell. A log file that cannot be opened is exit 2 with the reason on
 /// the original stderr; the program is not run without its log.
 fn redirectLog(io: Io, path: []const u8) void {
-    const f = Io.Dir.cwd().createFile(io, path, .{}) catch |e| {
-        std.debug.print("opensas: cannot open the log {s} ({t})\n", .{ path, e });
+    // Windows has handles, not descriptors 1 and 2 to replace: refuse there,
+    // as a log that cannot be opened is refused, rather than run without it.
+    if (@import("builtin").os.tag == .windows) {
+        std.debug.print("opensas: --log is not supported on Windows\n", .{});
         std.process.exit(2);
-    };
-    if (!dup2Ok(f.handle, 1) or !dup2Ok(f.handle, 2)) {
-        std.debug.print("opensas: cannot redirect the log to {s}\n", .{path});
-        std.process.exit(2);
+    } else {
+        const f = Io.Dir.cwd().createFile(io, path, .{}) catch |e| {
+            std.debug.print("opensas: cannot open the log {s} ({t})\n", .{ path, e });
+            std.process.exit(2);
+        };
+        if (!dup2Ok(f.handle, 1) or !dup2Ok(f.handle, 2)) {
+            std.debug.print("opensas: cannot redirect the log to {s}\n", .{path});
+            std.process.exit(2);
+        }
     }
 }
 
