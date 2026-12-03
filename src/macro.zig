@@ -3753,6 +3753,9 @@ fn sysfuncDispatch(a: std.mem.Allocator, fname: []const u8, args: []const []cons
     // dispatch recorded is downgraded to macro-class recoverable (or later
     // steps would be syntax-check-skipped) and the yield is missing — the old
     // soft path's render (bestNum(NaN) = "."), which the oracle prints too.
+    // An id %SYSFUNC(PRXPARSE) makes is the run's, not a step's.
+    const was_run_scope = functions.setPrxRunScope(true);
+    defer _ = functions.setPrxRunScope(was_run_scope);
     // OutOfMemory is no value: it propagates and ends the run.
     const r = functions.dispatch(&ev, fname, vals) catch |derr| {
         if (derr == error.OutOfMemory) return error.OutOfMemory;

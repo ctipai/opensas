@@ -678,6 +678,9 @@ pub const Entry = struct {
     scratch: [][2]?usize,
     caps_buf: [][2]?usize,
     src_buf: std.ArrayList(u8) = .empty,
+    /// Made by %SYSFUNC(PRXPARSE) in open code, not by a step: it lives for
+    /// the run, so every step can use the id (see `run_scope`).
+    for_run: bool = false,
 
     /// Clear the match state, as a freshly compiled pattern has it.
     fn clearMatch(e: *Entry) void {
@@ -697,8 +700,15 @@ const Match = struct { s: usize, e: usize, caps: [][2]?usize };
 // pattern, so no evaluation can run between resolving an entry and using it.
 
 var g_arena: ?std.heap.ArenaAllocator = null;
+/// The patterns `run_scope` made, freed only at the end of the run.
+var g_run_arena: ?std.heap.ArenaAllocator = null;
 /// PRXPARSE's patterns, in id order (ids ascend, but are not dense: see `literal`).
+/// The list itself is in `g_backing`, as it outlives a step's arena.
 var g_entries: std.ArrayList(*Entry) = .empty;
+
+/// Set while %SYSFUNC runs PRXPARSE in open code: that id was made by no
+/// step, so it lives for the run and every later step can use it.
+pub var run_scope: bool = false;
 /// The last id handed out. A pattern given as text to PRXMATCH and the rest
 /// consumes an id too, as it did when every such call compiled a new entry,
 /// so the ids PRXPARSE returns are the same numbers as before.
@@ -706,16 +716,33 @@ var g_next_id: u32 = 0;
 
 /// Patterns given as text (`prxmatch('/re/', s)`), compiled once per distinct
 /// text. Each has its own arena, so it can be freed alone: when `lit_max`
-/// texts are cached, a new text evicts the one used longest ago.
+/// texts are cached, a new text evicts the one used longest ago. The slots
+/// are on a list in order of use, the newest first, so the oldest is its tail.
 const LitSlot = struct {
     arena: std.heap.ArenaAllocator,
     entry: Entry,
     key: []const u8,
-    last_use: u64,
+    newer: ?*LitSlot = null,
+    older: ?*LitSlot = null,
 };
 var g_lit: std.StringHashMapUnmanaged(*LitSlot) = .empty;
-var g_lit_tick: u64 = 0;
+var g_lru_newest: ?*LitSlot = null;
+var g_lru_oldest: ?*LitSlot = null;
 const lit_max = 256;
+
+fn lruUnlink(slot: *LitSlot) void {
+    if (slot.newer) |n| n.older = slot.older else g_lru_newest = slot.older;
+    if (slot.older) |o| o.newer = slot.newer else g_lru_oldest = slot.newer;
+    slot.newer = null;
+    slot.older = null;
+}
+
+fn lruPushNewest(slot: *LitSlot) void {
+    slot.newer = null;
+    slot.older = g_lru_newest;
+    if (g_lru_newest) |n| n.newer = slot else g_lru_oldest = slot;
+    g_lru_newest = slot;
+}
 
 /// The deepest a match may recurse, in bytes of stack below the search's own
 /// frame. Past it the match stops with `PatternTooDeep`, an ERROR, never
@@ -727,6 +754,10 @@ pub var stack_limit: usize = 2 << 20;
 /// live in this module's arena; a stale id must not match in the next run.
 pub fn resetPerRun() void {
     endStep();
+    if (g_run_arena) |*ar| ar.deinit();
+    g_run_arena = null;
+    g_entries.deinit(g_backing);
+    g_entries = .empty;
     g_next_id = 0;
 }
 
@@ -735,9 +766,15 @@ pub fn resetPerRun() void {
 /// later step is given is the one it was given before. A later use of an
 /// earlier step's id is an unknown id: the caller reports an ERROR.
 pub fn endStep() void {
+    // Keep the run's entries (in id order), drop the step's.
+    var kept: usize = 0;
+    for (g_entries.items) |e| if (e.for_run) {
+        g_entries.items[kept] = e;
+        kept += 1;
+    };
+    g_entries.shrinkRetainingCapacity(kept);
     if (g_arena) |*ar| ar.deinit();
     g_arena = null;
-    g_entries = .empty;
     dropLiterals();
 }
 
@@ -746,6 +783,8 @@ fn dropLiterals() void {
     while (it.next()) |slot| freeSlot(slot.*);
     g_lit.deinit(g_backing);
     g_lit = .empty;
+    g_lru_newest = null;
+    g_lru_oldest = null;
 }
 
 fn freeSlot(slot: *LitSlot) void {
@@ -753,16 +792,15 @@ fn freeSlot(slot: *LitSlot) void {
     g_backing.destroy(slot);
 }
 
-/// Evict the cached text pattern used longest ago.
-fn evictOne() void {
-    var oldest: ?*LitSlot = null;
-    var it = g_lit.valueIterator();
-    while (it.next()) |slot| {
-        if (oldest == null or slot.*.last_use < oldest.?.last_use) oldest = slot.*;
-    }
-    const victim = oldest orelse return;
+/// Take the cached text pattern used longest ago out of the cache, its arena
+/// emptied but its memory kept, to hold the next text (no page is unmapped
+/// and mapped again for each new text once the cache is full).
+fn evictOne() *LitSlot {
+    const victim = g_lru_oldest.?; // called only on a full cache
+    lruUnlink(victim);
     _ = g_lit.remove(victim.key);
-    freeSlot(victim);
+    _ = victim.arena.reset(.retain_capacity);
+    return victim;
 }
 
 /// The registry's backing allocator; a test swaps in a failing one.
@@ -773,15 +811,21 @@ fn arena() std.mem.Allocator {
     return g_arena.?.allocator();
 }
 
+fn runArena() std.mem.Allocator {
+    if (g_run_arena == null) g_run_arena = std.heap.ArenaAllocator.init(g_backing);
+    return g_run_arena.?.allocator();
+}
+
 /// Compile a SAS PRX pattern (`/re/flags`, `s/re/repl/flags`, or a bare `re`) and
 /// register it; returns the 1-based id, or null on a compile error — LOUDLY
 /// (GAP-prxinvalidnote): an invalid pattern logs ERROR, an unimplemented
 /// construct logs UNSUPPORTED and marks the opensas gap (exit 2, D-009).
 pub fn parse(pattern: []const u8) Error!?u32 {
-    const a = arena();
+    const a = if (run_scope) runArena() else arena();
     const e = try a.create(Entry);
     e.* = (try compile(a, pattern)) orelse return null;
-    try g_entries.ensureUnusedCapacity(a, 1);
+    e.for_run = run_scope;
+    try g_entries.ensureUnusedCapacity(g_backing, 1);
     g_next_id += 1;
     e.id = g_next_id;
     g_entries.appendAssumeCapacity(e);
@@ -793,18 +837,20 @@ pub fn parse(pattern: []const u8) Error!?u32 {
 /// every call sees what a fresh compile gave (no earlier match, not freed).
 /// Null on a compile error, logged LOUD on every call as before.
 pub fn literal(pattern: []const u8) Error!?*Entry {
-    g_lit_tick += 1;
     if (g_lit.get(pattern)) |slot| {
         g_next_id += 1;
-        slot.last_use = g_lit_tick;
+        lruUnlink(slot);
+        lruPushNewest(slot);
         slot.entry.clearMatch();
         slot.entry.freed = false;
         return &slot.entry;
     }
-    if (g_lit.count() >= lit_max) evictOne();
     try g_lit.ensureUnusedCapacity(g_backing, 1);
-    const slot = try g_backing.create(LitSlot);
-    slot.arena = std.heap.ArenaAllocator.init(g_backing);
+    const slot = if (g_lit.count() >= lit_max) evictOne() else blk: {
+        const sl = try g_backing.create(LitSlot);
+        sl.* = .{ .arena = std.heap.ArenaAllocator.init(g_backing), .entry = undefined, .key = "" };
+        break :blk sl;
+    };
     errdefer freeSlot(slot);
     const a = slot.arena.allocator();
     slot.entry = (try compile(a, pattern)) orelse {
@@ -812,9 +858,9 @@ pub fn literal(pattern: []const u8) Error!?*Entry {
         return null;
     };
     slot.key = try a.dupe(u8, pattern);
-    slot.last_use = g_lit_tick;
     g_next_id += 1;
     g_lit.putAssumeCapacity(slot.key, slot);
+    lruPushNewest(slot);
     return &slot.entry;
 }
 

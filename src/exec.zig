@@ -5682,7 +5682,9 @@ pub const Executor = struct {
     /// CALL PRXFREE(rx): release the compiled pattern and set the id variable missing.
     fn callPrxfree(self: *Executor, c: ast.Call) Error!void {
         if (c.args.len < 1) return;
-        if (try self.prxIdOf(c.name, try self.ev.eval(&c.args[0]))) |rx| prx.free(rx);
+        // One resolve, by the functions' rules: a text pattern uses up its id
+        // number here as it always did.
+        if (try fns.prxId(self.ev, c.name, try self.ev.eval(&c.args[0]))) |rx| prx.free(rx);
         if (c.args[0] == .variable) try self.pdv.set(c.args[0].variable, Value.missing);
     }
 
@@ -11953,14 +11955,16 @@ test "PERF-infilecap: INFILE streams a >1 MiB external file — no size cap, eve
     // does not exist" for a file that EXISTS.
     const io_ = std.Io.Threaded.global_single_threaded.io();
     const n_rows: usize = 200_000;
-    const path = "/tmp/opensas_perf_infilecap_big.csv";
+    // The test's own folder, so two test runs at once do not share the file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/big.csv", .{tmp.sub_path});
     {
         var w: std.Io.Writer.Allocating = .init(f.a());
         var i: usize = 1;
         while (i <= n_rows) : (i += 1) try w.writer.print("{d},{d}\n", .{ i, i * 10 });
         try Io.Dir.cwd().writeFile(io_, .{ .sub_path = path, .data = w.written() });
     }
-    defer Io.Dir.cwd().deleteFile(io_, path) catch {};
 
     x.io = io_;
     x.infile = .{ .path = path, .dlm = ",", .dsd = true, .overflow = .truncover };

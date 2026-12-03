@@ -4018,7 +4018,7 @@ pub fn prxFail(ev: *eval.Evaluator, name: []const u8, e: prx.Error) eval.Error {
         error.OutOfMemory => return error.OutOfMemory,
         error.PatternTooDeep => {
             var ub: [32]u8 = undefined;
-            const r = ev.diags.fail(error.ExecError, 0, "The {s} regular expression backtracks too deeply: the match needs more stack than opensas allows.", .{upperName(&ub, name)});
+            const r = ev.diags.fail(error.ExecError, 0, "The {s} regular expression is too deep to match: the match needs more stack than opensas allows.", .{upperName(&ub, name)});
             ev.setError() catch {};
             return r;
         },
@@ -4028,6 +4028,15 @@ pub fn prxFail(ev: *eval.Evaluator, name: []const u8, e: prx.Error) eval.Error {
 fn upperName(buf: *[32]u8, name: []const u8) []const u8 {
     const n = @min(name.len, buf.len);
     return std.ascii.upperString(buf[0..n], name[0..n]);
+}
+
+/// Make PRXPARSE ids for the whole run (true) or for the running step (false);
+/// returns the previous setting. %SYSFUNC in open code sets it: no step made
+/// that id, so every step may use it.
+pub fn setPrxRunScope(on: bool) bool {
+    const was = prx.run_scope;
+    prx.run_scope = on;
+    return was;
 }
 
 /// How deep (bytes of stack) a PRX match may recurse; the CLI sets it from the
