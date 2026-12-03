@@ -237,6 +237,17 @@ pub fn build(b: *std.Build) void {
     const run_programs_tests = b.addRunArtifact(programs_tests);
     test_step.dependOn(&run_programs_tests.step);
 
+    // Out-of-memory behaviour: `zig build oom` runs the binary in child
+    // processes under address-space limits (tests/oom/oom_test.py). The zig
+    // test runner cannot set a resource limit, so a script does. Linux and
+    // python3 only, so it is not on `gate`; use -Doptimize=ReleaseFast, as the
+    // limits a Debug binary needs are larger and its runs slower.
+    const run_oom = b.addSystemCommand(&.{ "python3", "tests/oom/oom_test.py" });
+    run_oom.addArtifactArg(exe);
+    run_oom.has_side_effects = true;
+    const oom_step = b.step("oom", "Run the out-of-memory tests (Linux, python3)");
+    oom_step.dependOn(&run_oom.step);
+
     // Hermetic merge gate as ONE build graph. `zig build test && corpus &&
     // programs` pays an extra opensas compile after test (test binaries ≠
     // CLI exe). One step shares the exe across corpus/programs and overlaps
