@@ -705,6 +705,17 @@ pub fn resetPerRun() void {
     dropLiterals();
 }
 
+/// The end of a step: its compiled patterns are freed, as SAS frees a step's
+/// PRXPARSE ids when the step ends. Ids keep counting up, so an id number a
+/// later step is given is the one it was given before; an earlier step's id
+/// now answers as an id no pattern has.
+pub fn endStep() void {
+    if (g_arena) |*ar| ar.deinit();
+    g_arena = null;
+    g_entries = .empty;
+    dropLiterals();
+}
+
 fn dropLiterals() void {
     if (g_lit_arena) |*ar| ar.deinit();
     g_lit_arena = null;
@@ -1389,5 +1400,17 @@ test "a pattern given as text is compiled once and starts each call fresh" {
     const used = g_lit_arena.?.queryCapacity();
     for (0..1000) |_| _ = try matchId(a, "zzzzbzz");
     try t.expectEqual(used, g_lit_arena.?.queryCapacity());
+}
+
+test "a step's end frees its patterns and keeps the id count" {
+    resetPerRun();
+    defer resetPerRun();
+    const id = (try parse("/a/")).?;
+    _ = (try literal("/b/")).?;
+    try t.expectEqual(@as(usize, 1), try matchId(lookup(id), "a"));
+    endStep();
+    try t.expect(g_arena == null and g_lit_arena == null);
+    try t.expectEqual(@as(usize, 0), try matchId(lookup(id), "a"));
+    try t.expectEqual(@as(?u32, 3), try parse("/c/"));
 }
 

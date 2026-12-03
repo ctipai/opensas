@@ -852,6 +852,9 @@ pub const Executor = struct {
     /// single target (BUG-multioutput).
     extra_outs: []const *Dataset = &.{},
     hashes: std.ArrayList(*HashObject) = .empty, // `declare hash …` objects, live for the step
+    // The hash objects and their entries, freed when the step ends (endStep):
+    // the run's arena would keep every finished step's hash to the end.
+    hash_arena: ?std.heap.ArenaAllocator = null,
     declared: []const DeclVar = &.{}, // `length` variables, in declaration order (fixes column order)
     n_iter: usize = 0, // `_N_` automatic iteration counter
     // `_INFILE_` was referenced this step (BUG-infilebufvar): maybeNoteUninit
@@ -885,6 +888,19 @@ pub const Executor = struct {
     }
 
     /// Execute one DATA step, filling `out` with its observations.
+    fn hashArena(self: *Executor) std.mem.Allocator {
+        if (self.hash_arena == null) self.hash_arena = std.heap.ArenaAllocator.init(oom.page);
+        return self.hash_arena.?.allocator();
+    }
+
+    /// The step has ended: free its hash objects. What a step leaves behind
+    /// (its output data sets, macro variables, the log) is copied out of them.
+    pub fn endStep(self: *Executor) void {
+        self.hashes = .empty;
+        if (self.hash_arena) |*ar| ar.deinit();
+        self.hash_arena = null;
+    }
+
     pub fn run(self: *Executor, program: ast.Program, out: *Dataset) Error!void {
         self.cur_out = out;
         self.lib.var_labels.clearRetainingCapacity(); // labels are per-step (like self.formats)
@@ -6354,9 +6370,9 @@ pub const Executor = struct {
         // the existing object (idempotent), so `declare hash h;` followed by
         // `h = _new_ hash(ordered:'a');` picks the options up (GAP-hashnew).
         const h = self.findHash(d.name) orelse blk: {
-            const nh = try self.arena.create(HashObject);
+            const nh = try self.hashArena().create(HashObject);
             nh.* = .{ .name = d.name };
-            try self.hashes.append(self.arena, nh);
+            try self.hashes.append(self.hashArena(), nh);
             break :blk nh;
         };
         // Whitelist the constructor tags SAS defines (BUG-hashunknownarg): a
@@ -6684,7 +6700,7 @@ pub const Executor = struct {
             return self.diags.fail(error.ExecError, 0, "hash dataset {s} not found", .{src});
         for (0..ds.rowCount()) |ri| {
             const row = ds.row(ri);
-            const kv = try self.arena.alloc(Value, h.keys.items.len);
+            const kv = try self.hashArena().alloc(Value, h.keys.items.len);
             for (h.keys.items, 0..) |k, j| kv[j] = colVal(ds, row, k);
             const dup: ?usize = if (h.multidata) null else h.index.getContext(kv, .{});
             if (dup != null) switch (h.duplicate) {
@@ -6701,14 +6717,14 @@ pub const Executor = struct {
                 },
                 .replace => {}, // duplicate:'r' — fall through, overwrite below
             };
-            const dv = try self.arena.alloc(Value, h.datas.items.len);
+            const dv = try self.hashArena().alloc(Value, h.datas.items.len);
             for (h.datas.items, 0..) |dnm, j| dv[j] = colVal(ds, row, dnm);
             if (dup) |slot| { // duplicate:'r' → LAST record wins
                 h.entries.items[slot].datavals = dv;
                 continue;
             }
-            try h.entries.append(self.arena, .{ .keyvals = kv, .datavals = dv });
-            const gop = try h.index.getOrPutContext(self.arena, kv, .{});
+            try h.entries.append(self.hashArena(), .{ .keyvals = kv, .datavals = dv });
+            const gop = try h.index.getOrPutContext(self.hashArena(), kv, .{});
             if (!gop.found_existing) gop.value_ptr.* = h.entries.items.len - 1; // keep FIRST slot per key
         }
     }
@@ -6722,7 +6738,7 @@ pub const Executor = struct {
         for (h.entries.items, 0..) |e, i| {
             // multidata hashes hold several entries per key — keep the FIRST slot
             // so find() still returns the key's first record (BUG-hashmultidata).
-            const gop = try h.index.getOrPutContext(self.arena, e.keyvals, .{});
+            const gop = try h.index.getOrPutContext(self.hashArena(), e.keyvals, .{});
             if (!gop.found_existing) gop.value_ptr.* = i;
         }
     }
@@ -6758,17 +6774,17 @@ pub const Executor = struct {
                             dup = true;
                             break;
                         };
-                        if (!dup) try list.append(self.arena, c.name);
+                        if (!dup) try list.append(self.hashArena(), c.name);
                     }
                     continue;
                 };
                 for (self.pdv.vars.items) |v| {
                     if (isByFlag(v.name) or eqi(v.name, "_n_") or eqi(v.name, "_error_") or eqi(v.name, "_iorc_") or eqi(v.name, "_setobs_") or eqi(v.name, "_infile_")) continue;
-                    try list.append(self.arena, v.name);
+                    try list.append(self.hashArena(), v.name);
                 }
                 continue;
             }
-            try list.append(self.arena, try self.argName(arg));
+            try list.append(self.hashArena(), try self.argName(arg));
         }
     }
 
@@ -6802,9 +6818,11 @@ pub const Executor = struct {
         // ORDINARY scalar, `vars` is clean, evaluation proceeds, and the rc-1
         // guard correctly speaks instead.
         if (eqi(want, "data")) try self.hashRejectNestedData(vars);
+        // The list lives for one call (a stored entry copies it: dupeVals), so it
+        // goes in the evaluator's arena, the row's scratch while rows run.
         var out: std.ArrayList(Value) = .empty;
         for (args) |arg| {
-            if (arg.name) |nm| if (eqi(nm, want)) try out.append(self.arena, try self.ev.eval(arg.value));
+            if (arg.name) |nm| if (eqi(nm, want)) try out.append(self.ev.arena, try self.ev.eval(arg.value));
         }
         // BUG-hashoutputkeys-crash: an explicit key:/data: tag list must match the
         // defined variable count. A SHORT list left trailing entry cells
@@ -6826,7 +6844,7 @@ pub const Executor = struct {
         // reads the defined variables' own PDV values, matching by construction.
         if (out.items.len != 0) for (out.items, 0..) |v, i| try self.hashArgTypeCheck(h, vars[i], v, want);
         if (out.items.len == 0) {
-            for (vars) |v| try out.append(self.arena, self.pdv.get(v) orelse Value.missing);
+            for (vars) |v| try out.append(self.ev.arena, self.pdv.get(v) orelse Value.missing);
         }
         return out.items;
     }
@@ -6880,10 +6898,10 @@ pub const Executor = struct {
         };
         const dv = try self.collectArgs(h, h.datas.items, args, "data");
         const owned_kv = try self.dupeVals(kv); // index key must own its bytes (see dupeVals)
-        try h.entries.append(self.arena, .{ .keyvals = owned_kv, .datavals = try self.dupeVals(dv) });
+        try h.entries.append(self.hashArena(), .{ .keyvals = owned_kv, .datavals = try self.dupeVals(dv) });
         // The index keeps the FIRST slot per key: find() returns the first record,
         // find_next() walks the later ones (single-data keys are unique anyway).
-        const gop = try h.index.getOrPutContext(self.arena, owned_kv, .{});
+        const gop = try h.index.getOrPutContext(self.hashArena(), owned_kv, .{});
         if (!gop.found_existing) gop.value_ptr.* = h.entries.items.len - 1;
         return 0;
     }
@@ -6892,10 +6910,10 @@ pub const Executor = struct {
     /// cell slices, which live in the per-iteration scratch and are gone after
     /// the row boundary (BUG-datastepoom).
     fn dupeVals(self: *Executor, vals: []const Value) Error![]const Value {
-        const out = try self.arena.alloc(Value, vals.len);
+        const out = try self.hashArena().alloc(Value, vals.len);
         for (vals, 0..) |v, i| out[i] = switch (v) {
             .num => v,
-            .str => |s| .{ .str = try self.arena.dupe(u8, s) },
+            .str => |s| .{ .str = try self.hashArena().dupe(u8, s) },
         };
         return out;
     }
@@ -6910,8 +6928,8 @@ pub const Executor = struct {
             return 0;
         }
         const owned_kv = try self.dupeVals(kv);
-        try h.entries.append(self.arena, .{ .keyvals = owned_kv, .datavals = dv });
-        try h.index.putContext(self.arena, owned_kv, h.entries.items.len - 1, .{});
+        try h.entries.append(self.hashArena(), .{ .keyvals = owned_kv, .datavals = dv });
+        try h.index.putContext(self.hashArena(), owned_kv, h.entries.items.len - 1, .{});
         return 0;
     }
 
@@ -7884,6 +7902,10 @@ pub const Executor = struct {
 
     fn output(self: *Executor, out: *Dataset) Error!void {
         if (out.columns.items.len == 0) try self.seedSchema(out);
+        // `data _null_;` writes no observation. Its dataset is never registered
+        // (main.zig skips the commit), so a row kept here was memory held to
+        // the end of the run: one row per iteration of every _null_ step.
+        if (std.ascii.eqlIgnoreCase(out.name, "_null_")) return;
         try io.snapshot(out, self.pdv);
     }
 

@@ -412,6 +412,11 @@ pub var sysparm_text: []const u8 = "";
 /// open-handle table and HASHING_* digest table all hold pointers into a prior
 /// run's freed arenas — a stale 1-based handle must die, not dangle. Mirrors
 /// format.clearUserFormats; interpret() calls this at every run start.
+/// The end of a DATA step: free what the step's PRX calls compiled.
+pub fn endStep() void {
+    prx.endStep();
+}
+
 pub fn resetPerRun() void {
     prx.resetPerRun();
     dsfns.resetPerRun();

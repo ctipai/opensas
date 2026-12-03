@@ -2531,6 +2531,8 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
         xds[i] = xd;
     }
     ex.extra_outs = xds;
+    defer sas.functions.endStep(); // the step's compiled patterns end with it
+    defer ex.endStep(); // and its hash objects
     try ex.run(program, ds);
 
     try out.appendSlice(a, ex.log.items);
