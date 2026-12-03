@@ -380,6 +380,14 @@ def main():
         if made.rc != 0:
             raise SystemExit("could not make the input:\n" + made.log)
 
+        if not only or "cli" in only:
+            # A program file that cannot be read runs nothing: exit 1, never 0.
+            r = subprocess.run([binary, os.path.join(workdir, "no-such-program.sas")], capture_output=True, text=True)
+            if r.returncode != 1 or "cannot read" not in r.stderr:
+                failures.append(f"cli: an unreadable program file gave rc {r.returncode}")
+            else:
+                print("cli: an unreadable program file exits 1")
+
         if not only or "memory" in only:
             rows, bad = memory_checks(binary, workdir, inputs)
             failures += bad

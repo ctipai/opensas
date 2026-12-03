@@ -3753,9 +3753,10 @@ fn sysfuncDispatch(a: std.mem.Allocator, fname: []const u8, args: []const []cons
     // dispatch recorded is downgraded to macro-class recoverable (or later
     // steps would be syntax-check-skipped) and the yield is missing — the old
     // soft path's render (bestNum(NaN) = "."), which the oracle prints too.
-    // OutOfMemory records no .err diagnostic; leave the list untouched for it.
+    // OutOfMemory is no value: it propagates and ends the run.
     const r = functions.dispatch(&ev, fname, vals) catch |derr| {
-        if (derr != error.OutOfMemory) diags.recoverLastErr();
+        if (derr == error.OutOfMemory) return error.OutOfMemory;
+        diags.recoverLastErr();
         return ".";
     };
     return switch (r) {
@@ -7879,4 +7880,16 @@ test "BUG-sysfuncmissingdot: %sysfunc maps bare `.`/`.A`–`.Z` to numeric missi
     try std.testing.expectEqualStrings("2", try expand(a, "%sysfunc(n(1,.,3))", &d4));
     try std.testing.expectEqualStrings("4", try expand(a, "%sysfunc(sum(1,.,3))", &d4));
     try std.testing.expectEqualStrings("", try d4.render());
+}
+
+test "a failed allocation inside a %SYSFUNC call is an error, never a '.'" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diags = diag.Diagnostics.init(arena.allocator());
+    // The argument list is allocation 0; UPCASE's result is the next one.
+    var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, sysfuncDispatch(failing.allocator(), "upcase", &.{"abc"}, &diags));
+    try std.testing.expect(failing.has_induced_failure);
+    // With the memory it needs, the same call gives its value.
+    try std.testing.expectEqualStrings("ABC", try sysfuncDispatch(arena.allocator(), "upcase", &.{"abc"}, &diags));
 }

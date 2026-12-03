@@ -24,8 +24,7 @@ const Alignment = std.mem.Alignment;
 /// Set once by the CLI before the program runs. Must not return.
 pub var handler: ?*const fn () noreturn = null;
 
-/// Called by `FailFast` on a failed allocation; also by code that sees an
-/// out-of-memory condition from outside an allocator (an `mmap` the OS refused).
+/// Called by `FailFast` on a failed allocation.
 pub fn failed() void {
     if (handler) |h| h();
 }
@@ -93,3 +92,10 @@ test "FailFast passes a successful allocation through and returns null without a
     try t.expect(handler == null);
     try t.expectError(error.OutOfMemory, a.alloc(u8, 16));
 }
+
+test "both allocators the interpreter uses are wrapped" {
+    // An allocator left unwrapped is one whose failure a catch can swallow.
+    try t.expect(page.vtable == &FailFast.vtable);
+    try t.expect(general.vtable == &FailFast.vtable);
+}
+
