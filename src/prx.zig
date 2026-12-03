@@ -709,6 +709,9 @@ var g_entries: std.ArrayList(*Entry) = .empty;
 /// Set while %SYSFUNC runs PRXPARSE in open code: that id was made by no
 /// step, so it lives for the run and every later step can use it.
 pub var run_scope: bool = false;
+
+/// Set while the run's setup pass expands the program (see `parse`).
+pub var pre_pass: bool = false;
 /// The last id handed out. A pattern given as text to PRXMATCH and the rest
 /// consumes an id too, as it did when every such call compiled a new entry,
 /// so the ids PRXPARSE returns are the same numbers as before.
@@ -759,6 +762,8 @@ pub fn resetPerRun() void {
     g_entries.deinit(g_backing);
     g_entries = .empty;
     g_next_id = 0;
+    pre_pass = false;
+    run_scope = false;
 }
 
 /// The end of a step: its compiled patterns are freed, as SAS frees a step's
@@ -821,6 +826,17 @@ fn runArena() std.mem.Allocator {
 /// (GAP-prxinvalidnote): an invalid pattern logs ERROR, an unimplemented
 /// construct logs UNSUPPORTED and marks the opensas gap (exit 2, D-009).
 pub fn parse(pattern: []const u8) Error!?u32 {
+    if (pre_pass) {
+        // The run's setup pass expands the program once before it runs, and
+        // throws the text away; the run expands it again. The id number is
+        // used up, as it always was, but no entry is kept: no program text
+        // was given this id, and a later use of the number is the ERROR.
+        var tmp = std.heap.ArenaAllocator.init(g_backing);
+        defer tmp.deinit();
+        _ = (try compile(tmp.allocator(), pattern)) orelse return null;
+        g_next_id += 1;
+        return g_next_id;
+    }
     const a = if (run_scope) runArena() else arena();
     const e = try a.create(Entry);
     e.* = (try compile(a, pattern)) orelse return null;
@@ -1539,6 +1555,72 @@ test "an entry never moves or dies while it exists" {
     }
     try t.expectEqual(@as(usize, lit_max), g_lit.count());
     try t.expectEqual(@as(usize, 2), try matchId(keep, "akz"));
+}
+
+/// The use-order list of cached texts is whole: every link has its way back,
+/// it holds each cached text once and nothing else, and it ends at the oldest.
+fn expectLruWhole() !void {
+    var n: usize = 0;
+    var prev: ?*LitSlot = null;
+    var cur = g_lru_newest;
+    while (cur) |slot| : (cur = slot.older) {
+        try t.expect(slot.newer == prev);
+        try t.expect(g_lit.get(slot.key) == slot);
+        prev = slot;
+        n += 1;
+        try t.expect(n <= g_lit.count());
+    }
+    try t.expect(g_lru_oldest == prev);
+    try t.expectEqual(g_lit.count(), n);
+}
+
+test "a text that fails to compile leaves the use-order list whole, below, at and past a full cache" {
+    resetPerRun();
+    defer resetPerRun();
+    var buf: [32]u8 = undefined;
+    for (0..lit_max - 1) |i| _ = (try literal(try std.fmt.bufPrint(&buf, "/v{d}/", .{i}))).?;
+    try t.expect((try literal("/(k1/")) == null); // 255 cached: nothing evicted
+    try expectLruWhole();
+    try t.expectEqual(@as(usize, lit_max - 1), g_lit.count());
+    _ = (try literal("/v255/")).?;
+    try t.expectEqual(@as(usize, lit_max), g_lit.count());
+    // 256 cached: the oldest is evicted for the new text, whose compile fails.
+    try t.expect((try literal("/(k2/")) == null);
+    try expectLruWhole();
+    try t.expectEqual(@as(usize, lit_max - 1), g_lit.count());
+    try t.expect(g_lit.get("/v0/") == null);
+    // Filling to 256 again and past it, a failed text between each valid one.
+    for (0..2 * lit_max) |i| {
+        _ = (try literal(try std.fmt.bufPrint(&buf, "/w{d}/", .{i}))).?;
+        try t.expect((try literal(try std.fmt.bufPrint(&buf, "/(k{d}/", .{i}))) == null);
+        try expectLruWhole();
+    }
+    try t.expectEqual(@as(usize, 2), try matchId((try literal("/w511/")).?, "aw511"));
+    try expectLruWhole();
+}
+
+test "a text used again becomes the newest, so the oldest is evicted, not it" {
+    resetPerRun();
+    defer resetPerRun();
+    var buf: [32]u8 = undefined;
+    for (0..lit_max) |i| _ = (try literal(try std.fmt.bufPrint(&buf, "/u{d}/", .{i}))).?;
+    _ = (try literal("/u0/")).?; // a hit: u0 is now the newest, u1 the oldest
+    try expectLruWhole();
+    try t.expectEqualStrings("/u0/", g_lru_newest.?.key);
+    try t.expectEqualStrings("/u1/", g_lru_oldest.?.key);
+    _ = (try literal("/new/")).?;
+    try expectLruWhole();
+    try t.expect(g_lit.get("/u0/") != null);
+    try t.expect(g_lit.get("/u1/") == null);
+    try t.expectEqualStrings("/new/", g_lru_newest.?.key);
+    try t.expectEqualStrings("/u0/", g_lru_newest.?.older.?.key);
+    try t.expectEqualStrings("/u2/", g_lru_oldest.?.key);
+    // Hits on the newest and the oldest keep the list whole too.
+    _ = (try literal("/new/")).?;
+    try expectLruWhole();
+    _ = (try literal("/u2/")).?;
+    try expectLruWhole();
+    try t.expectEqualStrings("/u3/", g_lru_oldest.?.key);
 }
 
 test "each pattern keeps its own last match" {

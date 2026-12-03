@@ -4033,6 +4033,12 @@ fn upperName(buf: *[32]u8, name: []const u8) []const u8 {
 /// Make PRXPARSE ids for the whole run (true) or for the running step (false);
 /// returns the previous setting. %SYSFUNC in open code sets it: no step made
 /// that id, so every step may use it.
+/// Mark the run's setup pass, whose expanded text is thrown away: a PRXPARSE
+/// it runs uses up its id number but keeps no pattern.
+pub fn setPrxPrePass(on: bool) void {
+    prx.pre_pass = on;
+}
+
 pub fn setPrxRunScope(on: bool) bool {
     const was = prx.run_scope;
     prx.run_scope = on;

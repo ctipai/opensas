@@ -1,0 +1,3 @@
+valid n=300
+after m=300 bad=300
+again=2

@@ -10956,12 +10956,13 @@ test "BUG-multiinfilelastwins: two INFILEs keep independent cursors; EOF on the 
     f.prime();
     var x = f.exec();
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const fa = "/tmp/opensas_multiinfile_fa.txt";
-    const fb = "/tmp/opensas_multiinfile_fb.txt";
+    // The test's own folder, so two test runs at once do not share the files.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fa = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/fa.txt", .{tmp.sub_path});
+    const fb = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/fb.txt", .{tmp.sub_path});
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = fa, .data = "a1 1\na2 2\na3 3\n" });
-    defer Io.Dir.cwd().deleteFile(io_, fa) catch {};
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = fb, .data = "b1 10\nb2 20\nb3 30\nb4 40\nb5 50\n" });
-    defer Io.Dir.cwd().deleteFile(io_, fb) catch {};
     x.io = io_;
 
     const items_a = [_]ast.InputItem{ .{ .name = "aname", .type = .char }, .{ .name = "ax", .type = .num } };
@@ -12001,7 +12002,10 @@ test "INFILE reads a record of any length whole: just under, at and past the 256
     // record sits between each pair; a CR before a line feed is taken off; the
     // last record ends the file with no line feed.
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const path = "/tmp/opensas_infile_long_records.dat";
+    // The test's own folder, so two test runs at once do not share the file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/long_records.dat", .{tmp.sub_path});
     const sizes = [_]usize{ 262_143, 262_144, 262_145, 1 << 20, 8 << 20, 300_000 };
     const a = f.a();
     var want: std.ArrayList([]const u8) = .empty;
@@ -12022,7 +12026,6 @@ test "INFILE reads a record of any length whole: just under, at and past the 256
         }
         try Io.Dir.cwd().writeFile(io_, .{ .sub_path = path, .data = w.written() });
     }
-    defer Io.Dir.cwd().deleteFile(io_, path) catch {};
 
     x.io = io_;
     const got = try x.readInfileLines(.{ .path = path });

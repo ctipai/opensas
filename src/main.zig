@@ -309,7 +309,9 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     // on runtime macro timing, so this side-effect-free pass is safe and avoids
     // double-loading per chunk.
     var junk = sas.diag.Diagnostics.init(a);
+    sas.functions.setPrxPrePass(true);
     const setup_expanded = sas.macro.expand(a, src, &junk) catch |e| if (e == error.OutOfMemory) return e else "";
+    sas.functions.setPrxPrePass(false);
     // GH#17 ISS-macrolinemap: if the macro processor transformed the source at all,
     // every line the run reports is a POST-EXPANSION offset (macro bodies/%do add
     // newlines the source never had), so diag marks those positions `(expanded Lnn)`
@@ -5592,16 +5594,17 @@ test "GAP-filenameref: FILENAME fileref resolves for INFILE and FILE; PIPE fails
     defer arena.deinit();
     const a = arena.allocator();
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const path = "/tmp/opensas_gap_filenameref.txt";
-    defer Io.Dir.cwd().deleteFile(io_, path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(a, &tmp, "filenameref.txt");
     var diags = sas.diag.Diagnostics.init(a);
     var out: std.ArrayList(u8) = .empty;
     // `file REF;` writes through the fileref, `infile REF;` reads it back.
-    try interpret(a, &out, &diags,
-        "filename piomf \"/tmp/opensas_gap_filenameref.txt\";\n" ++
+    try interpret(a, &out, &diags, try std.fmt.allocPrint(a,
+        "filename piomf \"{s}\";\n" ++
             "data _null_; file piomf; put \"via fileref\"; run;\n" ++
             "data back; infile piomf; input line $20.; run;\n" ++
-            "proc print data=back; run;\n", io_);
+            "proc print data=back; run;\n", .{path}), io_);
     try std.testing.expect(!diags.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, out.items, "via fileref") != null);
     // a re-declaration re-binds the fileref (no duplicate-slot leak)
@@ -6333,7 +6336,10 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     defer arena.deinit();
     const a = arena.allocator();
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const lr = Libref{ .name = "o", .dir = "/tmp/opensas_0col", .readonly = false };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpPath(a, &tmp, "");
+    const lr = Libref{ .name = "o", .dir = dir, .readonly = false };
 
     // 0 columns: real SAS CREATES the set with a bare NOTE (Macro Language Ref,
     // SYSDATASTEPPHASE ex. 2, printed p. 246/pdf 261 — "NOTE: The data set
@@ -6346,16 +6352,14 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     const empty = try a.create(sas.dataset.Dataset);
     empty.* = sas.dataset.Dataset.init(a, "o.empty");
     try empty.appendRow(&.{});
-    // A leftover from an earlier run would make the two absence assertions below
-    // pass or fail for the wrong reason — start from a known-clean directory.
-    Io.Dir.cwd().deleteFile(io_, "/tmp/opensas_0col/empty.sas7bdat") catch {};
-    Io.Dir.cwd().deleteFile(io_, "/tmp/opensas_0col/empty.csv") catch {};
+    // The test's own folder starts empty, so the two absence assertions below
+    // cannot pass or fail on a leftover from an earlier run.
     g_failed = false;
     g_test_last_err = "";
     try writeMember(a, io_, lr, "empty", empty);
     try std.testing.expect(g_failed); // → exit 2 (D-009 gap), never exit 0
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "0-variable") != null);
-    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, "/tmp/opensas_0col/empty.sas7bdat", .{}));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, try tmpPath(a, &tmp, "empty.sas7bdat"), .{}));
 
     // BUG-csvzerocolphantom: NEITHER file may exist. The CSV used to be written
     // as two bytes ("\n\n") that reloaded as one phantom VAR1 column with 0
@@ -6364,7 +6368,7 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     // writer refuses and the sidecar is no longer created; that reload lie is
     // pinned directly on the two bytes by io.zig's BUG-csvzerocolphantom test,
     // so it stays proven rather than merely asserted here.
-    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, "/tmp/opensas_0col/empty.csv", .{}));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, try tmpPath(a, &tmp, "empty.csv"), .{}));
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "does NOT survive") != null);
 
     // Control: a normal 1-column member must NOT move — writes, no fail-loud.
@@ -6375,7 +6379,7 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     g_failed = false;
     try writeMember(a, io_, lr, "ctrl", ctrl);
     try std.testing.expect(!g_failed);
-    const s7 = try Io.Dir.cwd().readFileAlloc(io_, "/tmp/opensas_0col/ctrl.sas7bdat", a, max_file);
+    const s7 = try Io.Dir.cwd().readFileAlloc(io_, try tmpPath(a, &tmp, "ctrl.sas7bdat"), a, max_file);
     const back = try sas.io.readSas7bdat(a, s7, "o.ctrl"); // and it reads back
     try std.testing.expectEqual(@as(usize, 1), back.columns.items.len);
     g_failed = false; // leave the global clean for later tests
@@ -6388,6 +6392,12 @@ test "BUG-iostreamclobber: stdout writer is STREAMING, never positional" {
     var buf: [64]u8 = undefined;
     const w = stdoutWriter(std.testing.io, &buf);
     try std.testing.expect(w.mode == .streaming);
+}
+
+/// A path in a test's own folder (`std.testing.tmpDir`), so two test runs at
+/// once never share a file.
+fn tmpPath(a: std.mem.Allocator, tmp: *const std.testing.TmpDir, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, ".zig-cache/tmp/{s}{s}{s}", .{ &tmp.sub_path, if (name.len == 0) "" else "/", name });
 }
 
 fn diagHas(d: *const sas.diag.Diagnostics, needle: []const u8) bool {
@@ -6409,12 +6419,11 @@ test "FILE libref serves only the file's own member name + applies sibling .labe
     try ds.appendRow(&.{ .{ .str = "S1" }, .{ .num = 34 } });
     ds.setLabel("usubjid", "Unique Subject");
     ds.setFormat("age", "3.");
-    const s7 = "/tmp/flm_ae.sas7bdat";
-    const s7l = "/tmp/flm_ae.labels";
-    const xp = "/tmp/opensas_flm.xpt";
-    defer Io.Dir.cwd().deleteFile(io_, s7) catch {};
-    defer Io.Dir.cwd().deleteFile(io_, s7l) catch {};
-    defer Io.Dir.cwd().deleteFile(io_, xp) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s7 = try tmpPath(a, &tmp, "flm_ae.sas7bdat");
+    const s7l = try tmpPath(a, &tmp, "flm_ae.labels");
+    const xp = try tmpPath(a, &tmp, "opensas_flm.xpt");
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = s7, .data = try sas.io.writeSas7bdat(a, &ds) });
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = s7l, .data = (try sas.io.labelSidecar(a, &ds)).? });
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = xp, .data = try sas.io.writeXport(a, &ds) });
@@ -6423,12 +6432,12 @@ test "FILE libref serves only the file's own member name + applies sibling .labe
     //    format) survives a FILE-libref read, as on the directory path (F9).
     var out: std.ArrayList(u8) = .empty;
     var d1 = sas.diag.Diagnostics.init(a);
-    try interpret(a, &out, &d1,
-        "libname f \"/tmp/flm_ae.sas7bdat\";\n" ++
+    try interpret(a, &out, &d1, try std.fmt.allocPrint(a,
+        "libname f \"{s}\";\n" ++
             "data back; set f.flm_ae; run;\n" ++
             "data _null_; dsid=open(\"back\");\n" ++
             "  l=varlabel(dsid,1); fm=varfmt(dsid,2);\n" ++
-            "  put \"LBL=\" l; put \"FMT=\" fm; rc=close(dsid); run;\n", io_);
+            "  put \"LBL=\" l; put \"FMT=\" fm; rc=close(dsid); run;\n", .{s7}), io_);
     try std.testing.expect(!d1.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, out.items, "LBL=Unique Subject") != null); // label survived
     try std.testing.expect(std.mem.indexOf(u8, out.items, "FMT=3.") != null); // format survived
@@ -6437,8 +6446,8 @@ test "FILE libref serves only the file's own member name + applies sibling .labe
     //    refused, so SET fails loud like any absent member (captured diag).
     out.clearRetainingCapacity();
     var d2 = sas.diag.Diagnostics.init(a);
-    try interpret(a, &out, &d2,
-        "libname f \"/tmp/flm_ae.sas7bdat\";\ndata nope; set f.zzz_nonexistent; run;\n", io_);
+    try interpret(a, &out, &d2, try std.fmt.allocPrint(a,
+        "libname f \"{s}\";\ndata nope; set f.zzz_nonexistent; run;\n", .{s7}), io_);
     try std.testing.expect(d2.hasErrors());
     try std.testing.expect(diagHas(&d2, "File f.zzz_nonexistent does not exist"));
 
@@ -6446,13 +6455,13 @@ test "FILE libref serves only the file's own member name + applies sibling .labe
     //    stem is "opensas_flm", and `x.opensas_flm` is refused.
     out.clearRetainingCapacity();
     var d3 = sas.diag.Diagnostics.init(a);
-    try interpret(a, &out, &d3,
-        "libname x \"/tmp/opensas_flm.xpt\";\ndata back; set x.flm; run;\n", io_);
+    try interpret(a, &out, &d3, try std.fmt.allocPrint(a,
+        "libname x \"{s}\";\ndata back; set x.flm; run;\n", .{xp}), io_);
     try std.testing.expect(!d3.hasErrors());
     out.clearRetainingCapacity();
     var d4 = sas.diag.Diagnostics.init(a);
-    try interpret(a, &out, &d4,
-        "libname x \"/tmp/opensas_flm.xpt\";\ndata nope; set x.opensas_flm; run;\n", io_);
+    try interpret(a, &out, &d4, try std.fmt.allocPrint(a,
+        "libname x \"{s}\";\ndata nope; set x.opensas_flm; run;\n", .{xp}), io_);
     try std.testing.expect(diagHas(&d4, "does not exist"));
 }
 
@@ -6461,8 +6470,9 @@ test "F7(a): a second member into one XPORT libref fails loud and the first memb
     defer arena.deinit();
     const a = arena.allocator();
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const xp = "/tmp/f7a_multi.xpt";
-    defer Io.Dir.cwd().deleteFile(io_, xp) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const xp = try tmpPath(a, &tmp, "f7a_multi.xpt");
 
     // The silent-wrong repro: two members through one .xpt libref used to exit
     // 0 with ONLY the second on disk. Now the second is refused LOUDLY
@@ -6471,10 +6481,10 @@ test "F7(a): a second member into one XPORT libref fails loud and the first memb
     var d = sas.diag.Diagnostics.init(a);
     g_failed = false;
     g_test_last_err = "";
-    try interpret(a, &out, &d,
-        "libname o xport \"/tmp/f7a_multi.xpt\";\n" ++
+    try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+        "libname o xport \"{s}\";\n" ++
             "data o.one; x=1; run;\n" ++
-            "data o.two; y=2; run;\n", io_);
+            "data o.two; y=2; run;\n", .{xp}), io_);
     try std.testing.expect(g_failed);
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "already holds member one") != null);
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "member two NOT written") != null);
@@ -6492,8 +6502,8 @@ test "F7(a): a second member into one XPORT libref fails loud and the first memb
     var d2 = sas.diag.Diagnostics.init(a);
     g_failed = false;
     g_test_last_err = "";
-    try interpret(a, &out, &d2,
-        "libname o xport \"/tmp/f7a_multi.xpt\";\ndata o.one; x=99; run;\n", io_);
+    try interpret(a, &out, &d2, try std.fmt.allocPrint(a,
+        "libname o xport \"{s}\";\ndata o.one; x=99; run;\n", .{xp}), io_);
     try std.testing.expect(!g_failed);
     try std.testing.expect(!d2.hasErrors());
 }
@@ -6719,15 +6729,16 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     const a = arena.allocator();
     const io_ = std.Io.Threaded.global_single_threaded.io();
 
-    // Build truncated members from real fixture bytes (hermetic), in /tmp like
-    // the F7/FLM tests, deleted on exit.
+    // Build truncated members from real fixture bytes (hermetic), in the
+    // test's own folder like the F7/FLM tests, deleted on exit.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpPath(a, &tmp, "");
     const s7 = try Io.Dir.cwd().readFileAlloc(io_, "tests/corpus/includes/dslabel/d.sas7bdat", a, max_file);
-    const s7p = "/tmp/opensas_lb_trunc.sas7bdat";
-    defer Io.Dir.cwd().deleteFile(io_, s7p) catch {};
+    const s7p = try tmpPath(a, &tmp, "opensas_lb_trunc.sas7bdat");
     try std.testing.expect(sas.io.writeFileRaw(s7p, s7[0..200]));
     const xp = try Io.Dir.cwd().readFileAlloc(io_, "tests/corpus/includes/pc_ae.xpt", a, max_file);
-    const xpp = "/tmp/opensas_lb_trunc.xpt";
-    defer Io.Dir.cwd().deleteFile(io_, xpp) catch {};
+    const xpp = try tmpPath(a, &tmp, "opensas_lb_trunc.xpt");
     try std.testing.expect(sas.io.writeFileRaw(xpp, xp[0..400]));
 
     // 1) FILE-libref, truncated sas7bdat: ONE truthful ERROR naming the real
@@ -6736,8 +6747,8 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     {
         var out: std.ArrayList(u8) = .empty;
         var d = sas.diag.Diagnostics.init(a);
-        try interpret(a, &out, &d,
-            "libname f \"/tmp/opensas_lb_trunc.sas7bdat\";\ndata d; set f.opensas_lb_trunc; put \"RAN\"; run;\n", io_);
+        try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+            "libname f \"{s}\";\ndata d; set f.opensas_lb_trunc; put \"RAN\"; run;\n", .{s7p}), io_);
         try std.testing.expect(d.hasErrors());
         try std.testing.expect(diagHas(&d, "the file exists but is damaged or truncated"));
         try std.testing.expect(!diagHas(&d, "does not exist"));
@@ -6751,8 +6762,8 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     {
         var out: std.ArrayList(u8) = .empty;
         var d = sas.diag.Diagnostics.init(a);
-        try interpret(a, &out, &d,
-            "libname x \"/tmp/opensas_lb_trunc.xpt\";\ndata d; set x.opensas_lb_trunc; run;\n", io_);
+        try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+            "libname x \"{s}\";\ndata d; set x.opensas_lb_trunc; run;\n", .{xpp}), io_);
         try std.testing.expect(d.hasErrors());
         try std.testing.expect(diagHas(&d, "the file exists but is damaged or truncated"));
         try std.testing.expect(!diagHas(&d, "does not exist"));
@@ -6760,16 +6771,14 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     // 3) DIR-libref: a damaged .sas7bdat must NOT silently fall through to a
     //    stale .csv sidecar of the same member (D-002) — loud, csv never read.
     {
-        const dp = "/tmp/opensas_lb_dd.sas7bdat";
-        defer Io.Dir.cwd().deleteFile(io_, dp) catch {};
+        const dp = try tmpPath(a, &tmp, "opensas_lb_dd.sas7bdat");
         try std.testing.expect(sas.io.writeFileRaw(dp, s7[0..200]));
-        const cp = "/tmp/opensas_lb_dd.csv";
-        defer Io.Dir.cwd().deleteFile(io_, cp) catch {};
+        const cp = try tmpPath(a, &tmp, "opensas_lb_dd.csv");
         try std.testing.expect(sas.io.writeFileRaw(cp, "x\nSENTINEL_CSV_ROW\n"));
         var out: std.ArrayList(u8) = .empty;
         var d = sas.diag.Diagnostics.init(a);
-        try interpret(a, &out, &d,
-            "libname t \"/tmp\";\ndata d; set t.opensas_lb_dd; run;\nproc print data=d noobs; run;\n", io_);
+        try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+            "libname t \"{s}\";\ndata d; set t.opensas_lb_dd; run;\nproc print data=d noobs; run;\n", .{dir}), io_);
         try std.testing.expect(d.hasErrors());
         try std.testing.expect(diagHas(&d, "the file exists but is damaged or truncated"));
         try std.testing.expect(std.mem.indexOf(u8, out.items, "SENTINEL_CSV_ROW") == null);
@@ -6779,8 +6788,8 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     {
         var out: std.ArrayList(u8) = .empty;
         var d = sas.diag.Diagnostics.init(a);
-        try interpret(a, &out, &d,
-            "libname t \"/tmp\";\ndata d; set t.opensas_lb_absent; run;\n", io_);
+        try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+            "libname t \"{s}\";\ndata d; set t.opensas_lb_absent; run;\n", .{dir}), io_);
         try std.testing.expect(d.hasErrors());
         try std.testing.expect(diagHas(&d, "does not exist"));
         try std.testing.expect(!diagHas(&d, "damaged or truncated"));
