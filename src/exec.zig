@@ -3185,28 +3185,52 @@ pub const Executor = struct {
         } else if (self.io) |io_| {
             // ponytail: lines still collect in the arena (the .lines driver and
             // io.readList's record-windowing want a slice; true pull-streaming
-            // would have to cross io.zig). One record over the line-buffer size
-            // fails LOUD (StreamTooLong), never truncated.
+            // would have to cross io.zig). A record has NO length cap: LRECL= is
+            // inert (ISS-infilelrecl), so the reader takes a full line of any
+            // length. A line that fits the read buffer is taken in place; a
+            // longer one (a transport file read as text holds no line feed, so
+            // it is one record the size of the file) streams into an arena
+            // buffer that grows until the line feed or EOF. Only memory bounds
+            // a record, and running out of it fails LOUD, never truncated.
             const opened: ?Io.File = Io.Dir.cwd().openFile(io_, inf.path, .{}) catch null;
             if (opened) |file| {
                 defer file.close(io_);
-                var rbuf: [256 * 1024]u8 = undefined; // line buffer (SAS LRECL max is 1 MiB; 256 KiB covers the corpus)
+                var rbuf: [256 * 1024]u8 = undefined; // read buffer, not a record cap
                 var fr = file.reader(io_, &rbuf);
+                const r = &fr.interface;
                 var list: std.ArrayList([]const u8) = .empty;
                 // Buffer slices are transient → dupe each record into the arena.
                 // null = EOF; "\n" never yields a phantom trailing "" and a blank
                 // final record survives (no pop needed, unlike splitScalar).
-                while (fr.interface.takeDelimiter('\n') catch |err| switch (err) {
-                    error.StreamTooLong => {
-                        self.diags.report(.err, 0, "INFILE record exceeds the {d} KiB line buffer, {s}", .{ rbuf.len / 1024, inf.path }) catch {};
-                        return error.ExecError;
-                    },
-                    error.ReadFailed => {
-                        self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
-                        return error.ExecError;
-                    },
-                }) |ln| {
-                    try list.append(self.arena, std.mem.trimEnd(u8, try self.arena.dupe(u8, ln), "\r"));
+                while (true) {
+                    const rec: []const u8 = if (r.takeDelimiter('\n')) |got| blk: {
+                        const ln = got orelse break;
+                        break :blk try self.arena.dupe(u8, ln);
+                    } else |err| switch (err) {
+                        // StreamTooLong leaves the stream untouched: stream the
+                        // same record from its first byte with no limit, then
+                        // drop its line feed (absent when the file ends there).
+                        error.StreamTooLong => blk: {
+                            var aw: std.Io.Writer.Allocating = .init(self.arena);
+                            _ = r.streamDelimiterEnding(&aw.writer, '\n') catch |e| switch (e) {
+                                error.ReadFailed => {
+                                    self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
+                                    return error.ExecError;
+                                },
+                                error.WriteFailed => {
+                                    self.diags.report(.err, 0, "Out of memory reading an INFILE record, {s}", .{inf.path}) catch {};
+                                    return error.ExecError;
+                                },
+                            };
+                            if (r.bufferedLen() > 0) r.toss(1);
+                            break :blk aw.written();
+                        },
+                        error.ReadFailed => {
+                            self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
+                            return error.ExecError;
+                        },
+                    };
+                    try list.append(self.arena, std.mem.trimEnd(u8, rec, "\r"));
                 }
                 lines = list.items;
             } else {
@@ -11915,6 +11939,63 @@ test "PERF-infilecap: INFILE streams a >1 MiB external file — no size cap, eve
     const vi = out.indexOf("v").?;
     try t.expectEqual(@as(f64, @floatFromInt(n_rows)), out.row(n_rows - 1)[idi].num);
     try t.expectEqual(@as(f64, @floatFromInt(n_rows * 10)), out.row(n_rows - 1)[vi].num);
+}
+
+test "INFILE reads a record of any length whole: just under, at and past the 256 KiB read buffer, 1 MiB and 8 MiB" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    var x = f.exec();
+
+    // The read buffer used to be the record cap: a run of 262,144 bytes or
+    // more between line feeds stopped the step ("INFILE record exceeds the 256
+    // KiB line buffer"), and a transport file read as text — no line feed in
+    // it — is one record the size of the file. Each long record here starts
+    // with a byte that names it and ends with "END", with a filler whose bytes
+    // vary, so a record cut, shifted or joined to its neighbour fails. A short
+    // record sits between each pair; a CR before a line feed is taken off; the
+    // last record ends the file with no line feed.
+    const io_ = std.Io.Threaded.global_single_threaded.io();
+    const path = "/tmp/opensas_infile_long_records.dat";
+    const sizes = [_]usize{ 262_143, 262_144, 262_145, 1 << 20, 8 << 20, 300_000 };
+    const a = f.a();
+    var want: std.ArrayList([]const u8) = .empty;
+    {
+        var w: std.Io.Writer.Allocating = .init(a);
+        for (sizes, 0..) |n, k| {
+            const rec = try a.alloc(u8, n);
+            rec[0] = 'A' + @as(u8, @intCast(k));
+            for (rec[1 .. n - 3], 1..) |*b, i| b.* = 'a' + @as(u8, @intCast((i * 7 + k) % 26));
+            @memcpy(rec[n - 3 ..], "END");
+            try want.append(a, rec);
+            try w.writer.writeAll(rec);
+            if (k + 1 == sizes.len) break; // the last record ends the file
+            try w.writer.writeAll(if (k == 1) "\r\n" else "\n");
+            const short = try std.fmt.allocPrint(a, "short{d}", .{k});
+            try want.append(a, short);
+            try w.writer.print("{s}\n", .{short});
+        }
+        try Io.Dir.cwd().writeFile(io_, .{ .sub_path = path, .data = w.written() });
+    }
+    defer Io.Dir.cwd().deleteFile(io_, path) catch {};
+
+    x.io = io_;
+    const got = try x.readInfileLines(.{ .path = path });
+    try t.expect(!f.diags.hasErrors());
+    try t.expectEqual(want.items.len, got.len);
+    for (want.items, got) |w, g| try t.expectEqualSlices(u8, w, g);
+    try t.expectEqual(@as(usize, 8 << 20), got[8].len);
+
+    // End to end: INPUT reads past the old cap, from the 8 MiB record.
+    x.infile = .{ .path = path, .firstobs = 9, .obs = 9, .overflow = .truncover };
+    const items = [_]ast.InputItem{.{ .name = "head", .type = .char }};
+    const prog = [_]ast.Stmt{.{ .input = &items }};
+    var out = Dataset.init(a, "w");
+    try x.run(&prog, &out);
+    try t.expect(!f.diags.hasErrors());
+    try t.expectEqual(@as(usize, 1), out.rowCount());
+    // list input into the default $8 takes the record's first 8 bytes
+    try t.expectEqualStrings(want.items[8][0..8], out.row(0)[out.indexOf("head").?].str);
 }
 
 test "MERGE with a BY variable absent from one source fails loud, emits nothing (BUG-mergebymissing)" {
