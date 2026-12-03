@@ -309,9 +309,11 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     // on runtime macro timing, so this side-effect-free pass is safe and avoids
     // double-loading per chunk.
     var junk = sas.diag.Diagnostics.init(a);
-    sas.functions.setPrxPrePass(true);
-    const setup_expanded = sas.macro.expand(a, src, &junk) catch |e| if (e == error.OutOfMemory) return e else "";
-    sas.functions.setPrxPrePass(false);
+    const setup_expanded = blk: {
+        sas.functions.setPrxPrePass(true);
+        defer sas.functions.setPrxPrePass(false); // on every way out, an error too
+        break :blk sas.macro.expand(a, src, &junk) catch |e| if (e == error.OutOfMemory) return e else "";
+    };
     // GH#17 ISS-macrolinemap: if the macro processor transformed the source at all,
     // every line the run reports is a POST-EXPANSION offset (macro bodies/%do add
     // newlines the source never had), so diag marks those positions `(expanded Lnn)`

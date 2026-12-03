@@ -499,11 +499,13 @@ these caused real regressions (see D-001).
   Except: an id `%SYSFUNC(PRXPARSE(...))` makes in open code (`%let rx=...`)
          was made by no step: it lives for the run and every step can use it.
          The run's setup pass expands the program once and throws the text
-         away, so such a PRXPARSE runs twice; the setup pass's call uses up
-         its id number, as it always did, but keeps no pattern, so only the
-         id the program received is valid.
+         away, so such a PRXPARSE runs twice. The setup pass expands exactly
+         as the run does: its patterns work until it ends, then are dropped
+         (also when it ends by an error). Their id numbers stay used up, as
+         they always were, so only the id the program received is valid.
   Why:   answering "no match" for an id that names nothing is a wrong value
          at exit 0. Real SAS frees a step's regular expressions at its end; the
          stopping ERROR is our choice for the use of an invalid id.
   Check: tests/corpus/prx_id_scope.sas, prx_id_text_used.sas,
-         prx_sysfunc_id.sas, prx_free_text_id.sas, prx_sysfunc_pre_pass.sas.
+         prx_sysfunc_id.sas, prx_free_text_id.sas, prx_sysfunc_pre_pass.sas,
+         prx_setup_*.sas.

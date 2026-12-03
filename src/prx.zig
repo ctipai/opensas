@@ -681,6 +681,8 @@ pub const Entry = struct {
     /// Made by %SYSFUNC(PRXPARSE) in open code, not by a step: it lives for
     /// the run, so every step can use the id (see `run_scope`).
     for_run: bool = false,
+    /// Made by the run's setup pass (see `pre_pass`): valid until it ends.
+    for_pre: bool = false,
 
     /// Clear the match state, as a freshly compiled pattern has it.
     fn clearMatch(e: *Entry) void {
@@ -710,8 +712,31 @@ var g_entries: std.ArrayList(*Entry) = .empty;
 /// step, so it lives for the run and every later step can use it.
 pub var run_scope: bool = false;
 
-/// Set while the run's setup pass expands the program (see `parse`).
+/// Set while the run's setup pass expands the program: a PRXPARSE then makes
+/// a pattern that lives only until the pass ends (see `endPrePass`).
 pub var pre_pass: bool = false;
+/// The setup pass's patterns, all freed when it ends.
+var g_pre_arena: ?std.heap.ArenaAllocator = null;
+
+pub fn beginPrePass() void {
+    pre_pass = true;
+}
+
+/// The end of the setup pass, however it ends: its patterns are dropped. The
+/// id numbers it used stay used up, as they always were; the run expands the
+/// program again and that pass's PRXPARSE gets the next number, so a later use
+/// of a setup-pass number names no pattern and is the ERROR.
+pub fn endPrePass() void {
+    pre_pass = false;
+    var kept: usize = 0;
+    for (g_entries.items) |e| if (!e.for_pre) {
+        g_entries.items[kept] = e;
+        kept += 1;
+    };
+    g_entries.shrinkRetainingCapacity(kept);
+    if (g_pre_arena) |*ar| ar.deinit();
+    g_pre_arena = null;
+}
 /// The last id handed out. A pattern given as text to PRXMATCH and the rest
 /// consumes an id too, as it did when every such call compiled a new entry,
 /// so the ids PRXPARSE returns are the same numbers as before.
@@ -761,8 +786,8 @@ pub fn resetPerRun() void {
     g_run_arena = null;
     g_entries.deinit(g_backing);
     g_entries = .empty;
+    endPrePass();
     g_next_id = 0;
-    pre_pass = false;
     run_scope = false;
 }
 
@@ -816,6 +841,11 @@ fn arena() std.mem.Allocator {
     return g_arena.?.allocator();
 }
 
+fn preArena() std.mem.Allocator {
+    if (g_pre_arena == null) g_pre_arena = std.heap.ArenaAllocator.init(g_backing);
+    return g_pre_arena.?.allocator();
+}
+
 fn runArena() std.mem.Allocator {
     if (g_run_arena == null) g_run_arena = std.heap.ArenaAllocator.init(g_backing);
     return g_run_arena.?.allocator();
@@ -826,21 +856,13 @@ fn runArena() std.mem.Allocator {
 /// (GAP-prxinvalidnote): an invalid pattern logs ERROR, an unimplemented
 /// construct logs UNSUPPORTED and marks the opensas gap (exit 2, D-009).
 pub fn parse(pattern: []const u8) Error!?u32 {
-    if (pre_pass) {
-        // The run's setup pass expands the program once before it runs, and
-        // throws the text away; the run expands it again. The id number is
-        // used up, as it always was, but no entry is kept: no program text
-        // was given this id, and a later use of the number is the ERROR.
-        var tmp = std.heap.ArenaAllocator.init(g_backing);
-        defer tmp.deinit();
-        _ = (try compile(tmp.allocator(), pattern)) orelse return null;
-        g_next_id += 1;
-        return g_next_id;
-    }
-    const a = if (run_scope) runArena() else arena();
+    // The setup pass expands the program as the run will, so its patterns
+    // work for the rest of that pass; `endPrePass` drops them.
+    const a = if (pre_pass) preArena() else if (run_scope) runArena() else arena();
     const e = try a.create(Entry);
     e.* = (try compile(a, pattern)) orelse return null;
-    e.for_run = run_scope;
+    e.for_pre = pre_pass;
+    e.for_run = run_scope and !pre_pass;
     try g_entries.ensureUnusedCapacity(g_backing, 1);
     g_next_id += 1;
     e.id = g_next_id;
@@ -1621,6 +1643,20 @@ test "a text used again becomes the newest, so the oldest is evicted, not it" {
     _ = (try literal("/u2/")).?;
     try expectLruWhole();
     try t.expectEqualStrings("/u3/", g_lru_oldest.?.key);
+}
+
+test "the setup pass's patterns work until it ends, then are dropped, their ids still used up" {
+    resetPerRun();
+    defer resetPerRun();
+    beginPrePass();
+    const id = (try parse("/(b)c/")).?;
+    const e = lookup(id).?; // usable for the rest of the setup pass
+    try t.expectEqual(@as(usize, 2), try matchId(e, "abc"));
+    try t.expectEqualStrings("b", posn(e, 1)); // its last match too
+    endPrePass();
+    try t.expect(lookup(id) == null); // after it, the number names nothing
+    try t.expectEqual(id + 1, (try parse("/x/")).?); // and stays used up
+    try t.expect(!pre_pass);
 }
 
 test "each pattern keeps its own last match" {
