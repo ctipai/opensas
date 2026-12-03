@@ -4046,7 +4046,7 @@ test "infile: RECFM=F with LRECL= parses; other forms are gaps, junk is a user e
     try testing.expect(!p[2].infile.recfm_f); // V: the reader's own form
     try testing.expect(!p[3].infile.recfm_f); // LRECL= alone stays inert
 
-    const gaps = [_][]const u8{ "infile \"f\" recfm=n;", "infile \"f\" recfm=vb;", "infile \"f\" recfm=f;", "infile datalines recfm=f lrecl=5;" };
+    const gaps = [_][]const u8{ "infile \"f\" recfm=n;", "infile \"f\" recfm=n lrecl=5;", "infile \"f\" lrecl=5 recfm=n;", "infile \"f\" recfm=vb;", "infile \"f\" recfm=f;", "infile datalines recfm=f lrecl=5;" };
     for (gaps) |src| {
         diag.resetGap();
         var d = diag.Diagnostics.init(a);
