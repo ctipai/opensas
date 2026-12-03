@@ -1,0 +1,3 @@
+# corpus assertions
+row Exact Pr >= ChiSq 0.0857
+row-count 1 Exact Pr >= ChiSq {any}

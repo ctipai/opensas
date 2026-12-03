@@ -13,7 +13,7 @@ tracker: `[x]` = implemented in opensas with a fixture; `[ ]` = TODO.
 When a dev implements a function they read ONLY that function's Dictionary page
 for exact semantics, add a corpus fixture, and tick it here.
 
-**Coverage: 471/539 feasible (87%) — 68 TODO, 165 marked [~] N/A (Git/SOAP/MODULE/LDAP/file-I/O/memory/OS); 704 total documented**
+**Coverage: 472/540 feasible (87%) — 68 TODO, 164 marked [~] N/A (Git/SOAP/MODULE/LDAP/file-I/O/memory/OS); 704 total documented**
 
 Truly out-of-scope for a CSV/in-memory interpreter (memory PEEK/POKE, external
 DB/file engines, Git, GTL-only) may be marked `[~]` N/A with a one-line reason;
@@ -468,7 +468,7 @@ they don't block 100% of the *feasible* set.
 - [x] LFACT
 - [x] LGAMMA
 - [~] LIBNAME   (N/A: OS/engine external)
-- [~] LIBREF   (N/A: OS/engine external)
+- [x] LIBREF   (0 assigned / 70006 not; WORK, SASHELP, SASUSER and LIBNAME-statement librefs in statement order, CLEAR deassigns; >8 chars truncated with a NOTE — GH#67; fixture libref_fn)
 - [x] LOG
 - [x] LOG10
 - [x] LOG1PX
