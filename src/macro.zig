@@ -675,8 +675,8 @@ fn seedAutomatics(st: *State) Error!void {
     if (std.Thread.getCpuCount()) |n| {
         try st.setVar("sysncpu", try std.fmt.allocPrint(st.a, "{d}", .{n}));
     } else |_| {}
-    if (envValue(st.a, "USER")) |u| try st.setVar("sysuserid", u);
-    if (envValue(st.a, "HOSTNAME")) |h| try st.setVar("syshostname", h);
+    if (try envValue(st.a, "USER")) |u| try st.setVar("sysuserid", u);
+    if (try envValue(st.a, "HOSTNAME")) |h| try st.setVar("syshostname", h);
 }
 
 /// A resumable macro expander: it carries macro definitions and variables across
@@ -3573,7 +3573,7 @@ fn handleSysget(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8
         return pa.end;
     }
     const name = std.mem.trim(u8, try resolveText(st, pa.text), " \t\r\n");
-    if (envValue(st.a, name)) |val| {
+    if (try envValue(st.a, name)) |val| {
         try out.appendSlice(st.a, val);
     } else {
         try st.diags.warn(0, "%SYSGET: environment variable {s} is not defined", .{name});
@@ -3587,10 +3587,10 @@ fn handleSysget(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8
 /// plain getenv; Linux stays libc-free and scans /proc/self/environ. Other
 /// targets always miss (→ the %SYSGET warning); wire Init.environ_map down
 /// from main.zig when another port needs it.
-fn envValue(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+fn envValue(a: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[]const u8 {
     if (name.len == 0) return null;
     if (@import("builtin").os.tag == .macos) {
-        const nz = a.dupeZ(u8, name) catch oom.unrecoverable(); // null would read "not set"
+        const nz = try a.dupeZ(u8, name); // never null for a failed allocation: null reads "not set"
         const v = std.c.getenv(nz) orelse return null;
         return std.mem.span(v);
     }
@@ -3605,7 +3605,7 @@ fn envValue(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     while (buf.items.len < (1 << 20)) { // environ can't exceed the kernel arg max
         const n = file.readPositional(io, &.{chunk[0..]}, buf.items.len) catch return null;
         if (n == 0) break;
-        buf.appendSlice(a, chunk[0..n]) catch oom.unrecoverable(); // null would read "not set"
+        try buf.appendSlice(a, chunk[0..n]); // never null for a failed allocation: null reads "not set"
     }
     return envScan(buf.items, name);
 }
@@ -7922,12 +7922,12 @@ test "F12 automatics fidelity: trimmed &SYSDAY, %put &=name, honest SYSNCPU/SYSU
     if (std.Thread.getCpuCount()) |_| {
         try expectExpand("%if &sysncpu >= 1 %then C;%else N;", "C");
     } else |_| {}
-    if (envValue(a, "USER")) |u| {
+    if (try envValue(a, "USER")) |u| {
         var d4 = diag.Diagnostics.init(a);
         const got = try expand(a, "[&sysuserid]", &d4);
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "[{s}]", .{u}), got);
     }
-    if (envValue(a, "HOSTNAME")) |h| {
+    if (try envValue(a, "HOSTNAME")) |h| {
         var d5 = diag.Diagnostics.init(a);
         const got = try expand(a, "[&syshostname]", &d5);
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "[{s}]", .{h}), got);
