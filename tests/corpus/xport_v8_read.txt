@@ -56,4 +56,6 @@ USUBJID=S-003 LONGVARI=-42 AGE=. n=1
     Variables with unequal values: 0
     Total unequal values: 0
 
+  NOTE: Attributes differ between base and compare: label.
+
   NOTE: No unequal values were found. All values compared are exactly equal.
