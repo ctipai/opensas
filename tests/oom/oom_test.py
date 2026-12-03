@@ -335,9 +335,30 @@ def same_as(r, ref):
     return r.rc == 0 and r.log == ref.log and r.outputs == ref.outputs
 
 
-def switch_point(binary, workdir, program, ref):
+def load_floor(binary, workdir):
+    """The smallest limit in MB at which the kernel can load the binary at all.
+
+    Below it the process ends on a signal before any opensas code runs: the
+    executable's own image does not fit the address space. No handler can turn
+    that into a message, so the sweep starts here. A run at or above it that
+    ends on a signal is still a failure."""
+    lo, hi = 1, 8
+    while run(binary, workdir, "", hi).rc < 0:
+        lo, hi = hi, hi * 2
+        if hi > CAP_MB:
+            raise SystemExit("the binary does not start under the cap")
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if run(binary, workdir, "", mid).rc < 0:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def switch_point(binary, workdir, program, ref, floor):
     """The smallest limit in MB at which the program runs to the end."""
-    lo, hi = 8, max(64, ref.peak_kb // 1024 * 4 + 160)
+    lo, hi = floor, max(64, ref.peak_kb // 1024 * 4 + 160)
     while not same_as(run(binary, workdir, program, hi), ref):
         hi *= 2
         if hi > CAP_MB:
@@ -397,6 +418,8 @@ def main():
                 else:
                     print(f"memory {n:7} records x {steps:2} steps: control {c:5} MB  date step {g:5} MB")
 
+        floor = load_floor(binary, workdir)
+        print(f"load floor {floor} MB: below it the kernel cannot load the binary")
         programs = {k: HEAD.format(inputs=inputs) + v + AFTER for k, v in CLASSES.items()}
         programs["prx_heavy"] = HEAD.format(inputs=inputs) + PRX_HEAVY + AFTER
         for name, program in programs.items():
@@ -406,14 +429,16 @@ def main():
             if ref.rc != 0 or "after.xpt" not in ref.outputs or "result.xpt" not in ref.outputs:
                 failures.append(f"{name}: the unlimited run failed (rc {ref.rc})\n{ref.log}")
                 continue
-            sw = switch_point(binary, workdir, program, ref)
+            sw = switch_point(binary, workdir, program, ref, floor)
             if name == "prx_heavy":
                 # 40 limits below the switch point, one MB apart, then 8 above it.
-                limits = list(range(max(8, sw - 40), sw)) + list(range(sw, sw + 8))
+                limits = list(range(max(floor, sw - 40), sw)) + list(range(sw, sw + 8))
             else:
-                # The smallest limits too: a failure before the program starts
-                # (the environment, the interpreter's stack) is a stop as well.
-                limits = sorted({max(8, sw - d) for d in (1, 2, 3, 5, 8, 13, 21, 34)} | {8, 16, 32, sw, sw + 1, sw + 4})
+                # The smallest limits the binary loads at too: a failure before
+                # the program starts (the environment, the interpreter's stack)
+                # is a stop as well.
+                low = {floor, floor + 8, max(floor, 32)}
+                limits = sorted({max(floor, sw - d) for d in (1, 2, 3, 5, 8, 13, 21, 34)} | low | {sw, sw + 1, sw + 4})
             stops, successes, bad = sweep(binary, workdir, name, program, limits, ref)
             failures += bad
             if stops == 0:
