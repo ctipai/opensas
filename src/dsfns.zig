@@ -10,6 +10,7 @@
 //! options — read-only sequential/positional access over the in-memory tables.
 
 const std = @import("std");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const exec = @import("exec.zig");
 const Library = exec.Library;
 const Dataset = @import("dataset.zig").Dataset;
@@ -40,7 +41,7 @@ pub fn resetPerRun() void {
 }
 
 fn arena() std.mem.Allocator {
-    if (g_arena == null) g_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    if (g_arena == null) g_arena = std.heap.ArenaAllocator.init(oom.page);
     return g_arena.?.allocator();
 }
 
@@ -111,11 +112,11 @@ pub fn boundLibrefs() []const Libref {
     return librefs;
 }
 
-fn memberPath(dir: []const u8, member: []const u8) ?[]const u8 {
+fn memberPath(dir: []const u8, member: []const u8) error{OutOfMemory}!?[]const u8 {
     var buf: [1024]u8 = undefined;
     for (sio.member_exts) |ext| {
         const path = std.fmt.bufPrint(&buf, "{s}/{s}{s}", .{ dir, member, ext }) catch return null;
-        if (sio.fileExistsRaw(path)) return arena().dupe(u8, path) catch null;
+        if (sio.fileExistsRaw(path)) return try arena().dupe(u8, path);
     }
     return null;
 }
@@ -126,7 +127,7 @@ fn memberPath(dir: []const u8, member: []const u8) ?[]const u8 {
 /// lower-cased (SAS names are case-insensitive; disk files usually aren't).
 /// Arena-owned path, or null. EXIST uses it as a pure probe; OPEN loads
 /// through it (GAP-opendisk).
-fn diskPath(name: []const u8) ?[]const u8 {
+fn diskPath(name: []const u8) error{OutOfMemory}!?[]const u8 {
     const nm = std.mem.trim(u8, name, " ");
     const dot = std.mem.lastIndexOfScalar(u8, nm, '.') orelse return null;
     const lr = for (librefs) |lr| {
@@ -138,12 +139,12 @@ fn diskPath(name: []const u8) ?[]const u8 {
     // same rule as main's loadLibInputs (BUG-filelibrefmember). Without it,
     // EXIST answered 1 for any member name while SET of that name failed.
     if (sio.endsWithIgnoreCase(lr.dir, ".sas7bdat") or sio.endsWithIgnoreCase(lr.dir, ".xpt")) {
-        const bytes = sio.readFileRaw(arena(), lr.dir) orelse return null;
+        const bytes = (try sio.readFileRaw(arena(), lr.dir)) orelse return null;
         const held = sio.stampedMemberName(lr.dir, bytes);
         const ok = eqi(member, held) or (member.len > 8 and held.len == 8 and eqi(member[0..8], held));
         return if (ok) lr.dir else null;
     }
-    if (memberPath(lr.dir, member)) |p| return p;
+    if (try memberPath(lr.dir, member)) |p| return p;
     var mbuf: [32]u8 = undefined; // SAS member names are <= 32 chars
     if (member.len > mbuf.len) return null;
     const lower = std.ascii.lowerString(&mbuf, member);
@@ -159,19 +160,27 @@ var disk_loaded: std.ArrayList(struct { name: []const u8, ds: *Dataset }) = .emp
 /// NOT into the bound Library, so writeLibOutputs/loaded_ro semantics stay
 /// untouched (GAP-opendisk). Applies the `.labels` sidecar (VARLABEL/VARFMT/
 /// VARINFMT read those attrs). Null when the member isn't on disk or won't parse.
-fn loadFromDisk(name: []const u8) ?*Dataset {
+fn loadFromDisk(name: []const u8) error{OutOfMemory}!?*Dataset {
     const nm = std.mem.trim(u8, name, " ");
     for (disk_loaded.items) |e| if (eqi(e.name, nm)) return e.ds;
-    const path = diskPath(nm) orelse return null;
+    const path = (try diskPath(nm)) orelse return null;
     const a = arena();
-    const bytes = sio.readFileRaw(a, path) orelse return null;
+    const bytes = (try sio.readFileRaw(a, path)) orelse return null;
     const member = nm[(std.mem.lastIndexOfScalar(u8, nm, '.') orelse return null) + 1 ..];
-    const ds = (sio.readByExt(a, path, bytes, member) catch return null) orelse return null;
+    // A file that does not parse opens as "no such table" (OPEN's 0); running
+    // out of memory reading it is not that.
+    const ds = (sio.readByExt(a, path, bytes, member) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    }) orelse return null;
     if (std.mem.lastIndexOfScalar(u8, path, '.')) |ext| { // data path -> sidecar path
-        const lpath = std.fmt.allocPrint(a, "{s}{s}", .{ path[0..ext], sio.label_ext }) catch return null;
-        if (sio.readFileRaw(a, lpath)) |lb| sio.applyLabelSidecar(a, ds, lb) catch {};
+        const lpath = try std.fmt.allocPrint(a, "{s}{s}", .{ path[0..ext], sio.label_ext });
+        if (try sio.readFileRaw(a, lpath)) |lb| sio.applyLabelSidecar(a, ds, lb) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
     }
-    disk_loaded.append(a, .{ .name = a.dupe(u8, nm) catch return null, .ds = ds }) catch return null;
+    try disk_loaded.append(a, .{ .name = try a.dupe(u8, nm), .ds = ds });
     return ds;
 }
 
@@ -205,9 +214,9 @@ const miss = std.math.nan(f64);
 
 /// EXIST(member): 1 if the data set is in the library or on disk under a bound
 /// libref (BUG-existdisk), else 0.
-pub fn exist(name: []const u8) f64 {
+pub fn exist(name: []const u8) error{OutOfMemory}!f64 {
     if (find(name) != null) return 1;
-    return if (diskPath(name) != null) 1 else 0;
+    return if ((try diskPath(name)) != null) 1 else 0;
 }
 
 /// The DISK half of EXIST on its own: does `libref.member` have a file under a
@@ -215,8 +224,8 @@ pub fn exist(name: []const u8) f64 {
 /// fallback — a WORK data set of the same short name must not be mistaken for a
 /// permanent member (GAP-errgatereplaces). Always false with no bound librefs
 /// (a pure in-memory run has no disk semantics).
-pub fn onDisk(name: []const u8) bool {
-    return diskPath(name) != null;
+pub fn onDisk(name: []const u8) error{OutOfMemory}!bool {
+    return (try diskPath(name)) != null;
 }
 
 /// OPEN(member): a positive dsid, or 0 if the table does not exist. A member
@@ -224,20 +233,20 @@ pub fn onDisk(name: []const u8) bool {
 /// (GAP-opendisk). ponytail: the load cache is per run (cleared on rebind);
 /// a within-run DELETE then re-OPEN of the same disk member serves the cached
 /// rows — evict on delete if a real program ever does that.
-pub fn open(name: []const u8) f64 {
+pub fn open(name: []const u8) error{OutOfMemory}!f64 {
     // STAT-DATASET-001: OPEN('member(TYPE=name)') — the TYPE= override is the
     // only data set option honoured here (SAS 9.4 run: ATTRC TYPE then reads
     // COV); the dsid sees a shallow copy whose type is the override.
     if (typeOverride(name)) |ov| {
-        const src = find(ov.member) orelse loadFromDisk(ov.member) orelse return 0;
-        const copy = arena().create(Dataset) catch return 0;
+        const src = find(ov.member) orelse (try loadFromDisk(ov.member)) orelse return 0;
+        const copy = try arena().create(Dataset);
         copy.* = src.*;
-        copy.ds_type = std.ascii.allocUpperString(arena(), ov.type_name) catch return 0;
-        opens.append(arena(), .{ .ds = copy }) catch return 0;
+        copy.ds_type = try std.ascii.allocUpperString(arena(), ov.type_name);
+        try opens.append(arena(), .{ .ds = copy });
         return @floatFromInt(opens.items.len);
     }
-    const ds = find(name) orelse loadFromDisk(name) orelse return 0;
-    opens.append(arena(), .{ .ds = ds }) catch return 0;
+    const ds = find(name) orelse (try loadFromDisk(name)) orelse return 0;
+    try opens.append(arena(), .{ .ds = ds });
     return @floatFromInt(opens.items.len);
 }
 
@@ -468,12 +477,11 @@ pub fn dropnote(dsid: f64, marker: f64) f64 {
 
 /// DSNAME(dsid): the open data set's two-level name in upper case (the WORK
 /// library when the stored name is one-level), or "" for a bad id.
-pub fn dsname(dsid: f64) []const u8 {
+pub fn dsname(a: std.mem.Allocator, dsid: f64) error{OutOfMemory}![]const u8 {
     const o = entry(dsid) orelse return "";
-    const a = arena();
-    const up = std.ascii.allocUpperString(a, o.ds.name) catch return "";
+    const up = try std.ascii.allocUpperString(a, o.ds.name);
     if (std.mem.indexOfScalar(u8, up, '.') != null) return up;
-    return std.fmt.allocPrint(a, "WORK.{s}", .{up}) catch "";
+    return std.fmt.allocPrint(a, "WORK.{s}", .{up});
 }
 
 fn eqi(a: []const u8, b: []const u8) bool {
@@ -498,7 +506,7 @@ test "BUG-sclbind round-trip: open(work.t)->fetch->getvarn(varnum('x')) == 42" {
     try lib.put("t", ds);
     bind(&lib);
 
-    const dsid = open("work.t");
+    const dsid = try open("work.t");
     try t.expect(dsid >= 1); // OPEN resolved (not 0)
     try t.expectEqual(@as(f64, 0), fetch(dsid)); // FETCH the row
     const vn = varnum(dsid, "x");
@@ -522,7 +530,7 @@ test "SCL positional: NOTE/POINT/REWIND/DROPNOTE + DSNAME (real values)" {
     try lib.put("t", ds);
     bind(&lib);
 
-    const id = open("work.t");
+    const id = try open("work.t");
     try t.expect(id >= 1);
     // walk to obs 2, NOTE it, walk on, then POINT back and re-read the SAME value
     try t.expectEqual(@as(f64, 0), fetch(id)); // obs 1
@@ -549,7 +557,7 @@ test "SCL positional: NOTE/POINT/REWIND/DROPNOTE + DSNAME (real values)" {
     try t.expectEqual(@as(f64, -1), point(id, 99));
 
     // DSNAME → the two-level upper-case name
-    try t.expectEqualStrings("WORK.T", dsname(id));
+    try t.expectEqualStrings("WORK.T", try dsname(a, id));
     _ = close(id);
 }
 
@@ -569,12 +577,12 @@ test "SCL engine: open/exist/attrn/varnum/fetch/getvar/curobs/fetchobs/close" {
     bind(&lib);
 
     // EXIST before OPEN
-    try t.expectEqual(@as(f64, 1), exist("have"));
-    try t.expectEqual(@as(f64, 1), exist("work.have"));
-    try t.expectEqual(@as(f64, 0), exist("nope"));
+    try t.expectEqual(@as(f64, 1), try exist("have"));
+    try t.expectEqual(@as(f64, 1), try exist("work.have"));
+    try t.expectEqual(@as(f64, 0), try exist("nope"));
 
     // OPEN → a positive dsid; metadata via ATTRN/ATTRC/VARNUM
-    const id = open("work.have");
+    const id = try open("work.have");
     try t.expect(id >= 1);
     try t.expectEqual(@as(f64, 2), attrn(id, "NOBS"));
     try t.expectEqual(@as(f64, 2), attrn(id, "NVARS"));
@@ -652,7 +660,7 @@ test "GAP-opendisk: OPEN lazy-loads a disk-only member into the dsfns arena, not
     defer bindLibrefs(&.{});
 
     // upper-case member resolves the lower-case te.sas7bdat (EXIST's case-fallback)
-    const id = open("l.TE");
+    const id = try open("l.TE");
     try t.expect(id >= 1);
     try t.expectEqual(@as(f64, 2), attrn(id, "NOBS"));
     try t.expectEqual(@as(f64, 6), attrn(id, "NVARS"));
@@ -661,15 +669,15 @@ test "GAP-opendisk: OPEN lazy-loads a disk-only member into the dsfns arena, not
     try t.expect(lib.find("l.TE") == null and lib.find("te") == null);
 
     // a second OPEN hands out a fresh dsid but reuses the one cached load
-    const id2 = open("l.te");
+    const id2 = try open("l.te");
     try t.expect(id2 >= 1 and id2 != id);
     try t.expectEqual(@as(f64, 2), attrn(id2, "NOBS"));
     _ = close(id);
     _ = close(id2);
 
     // absent member / unbound libref still 0
-    try t.expectEqual(@as(f64, 0), open("l.nope"));
-    try t.expectEqual(@as(f64, 0), open("nolib.te"));
+    try t.expectEqual(@as(f64, 0), try open("l.nope"));
+    try t.expectEqual(@as(f64, 0), try open("nolib.te"));
 }
 
 test "STAT-DATASET-001: OPEN member(TYPE=name) overrides the type on the dsid only" {
@@ -683,7 +691,7 @@ test "STAT-DATASET-001: OPEN member(TYPE=name) overrides the type on the dsid on
     try ds.appendRow(&.{.{ .num = 1 }});
     try lib.put("raw", ds);
     bind(&lib);
-    const id = open("raw( type = cov )");
+    const id = try open("raw( type = cov )");
     try t.expect(id >= 1);
     try t.expectEqualStrings("COV", attrc(id, "TYPE"));
     try t.expectEqual(@as(f64, 1), attrn(id, "NOBS"));
@@ -695,8 +703,8 @@ test "STAT-DATASET-001: OPEN member(TYPE=name) overrides the type on the dsid on
     try t.expect(!typeAmongOtherOptions("c(type=cov)"));
     try t.expect(!typeAmongOtherOptions("c(keep=x)"));
     try t.expect(!typeAmongOtherOptions("c(keep=mytype)"));
-    try t.expectEqualStrings("", attrc(open("raw"), "TYPE"));
-    try t.expectEqual(@as(f64, 0), open("nope(type=cov)"));
+    try t.expectEqualStrings("", attrc(try open("raw"), "TYPE"));
+    try t.expectEqual(@as(f64, 0), try open("nope(type=cov)"));
     try t.expect(typeOverride("raw(type=1x)") == null); // not a SAS name
     try t.expect(typeOverride("raw(where=(x>1))") == null);
 }

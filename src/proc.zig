@@ -24,6 +24,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const lex = @import("lexer.zig");
 const diag = @import("diag.zig");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const Value = @import("value.zig").Value;
 const Dataset = @import("dataset.zig").Dataset;
 const Column = @import("dataset.zig").Column;
@@ -2230,8 +2231,8 @@ fn computeMoments(comptime native_univariate: bool, comptime flags_only: bool, r
     var pc = [_]f64{nan} ** 12; // p1,p5,p10,p20,p30,p40,p60,p70,p80,p90,p95,p99
     var mode: f64 = nan;
     var mbuf: [4096]f64 = undefined;
-    const heap: ?[]f64 = if (n > mbuf.len) (std.heap.page_allocator.alloc(f64, n) catch null) else null;
-    defer if (heap) |h| std.heap.page_allocator.free(h);
+    const heap: ?[]f64 = if (n > mbuf.len) (oom.page.alloc(f64, n) catch oom.unrecoverable()) else null;
+    defer if (heap) |h| oom.page.free(h);
     const buf: []f64 = heap orelse mbuf[0..]; // ponytail: page_allocator — no arena threaded here; short-lived
     if (n <= buf.len) {
         var k: usize = 0;
@@ -6938,7 +6939,7 @@ fn dsKill(arena: std.mem.Allocator, lib: *Library, libname: ?[]const u8) void {
     // KILL sweeps the on-disk members of a directory libname too
     // (BUG-datasetsdeletedisk); the empty stem prefix-matches every member.
     if (!work) {
-        const all = std.fmt.allocPrint(arena, "{s}.", .{libname.?}) catch return;
+        const all = std.fmt.allocPrint(arena, "{s}.", .{libname.?}) catch oom.unrecoverable(); // a return would leave the members on disk
         _ = unlinkDisk(arena, all, true);
     }
 }
@@ -7499,7 +7500,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                     // The skip needs the member PROVABLY absent: a disk-only
                     // member we cannot rename is still a loud gap.
                     const oldq = try dsQualify(arena, libname, stmt[k].text);
-                    if (!dsRename(lib, oldq, newq) and !(nowarn and !dsfns.onDisk(oldq)))
+                    if (!dsRename(lib, oldq, newq) and !(nowarn and !(try dsfns.onDisk(oldq))))
                         unsupported("PROC DATASETS: CHANGE member not found");
                 } else break;
             }
@@ -10553,7 +10554,7 @@ pub fn runImport(cx: ProcCtx, toks: []const Token) diag.Error!void {
         unsupported(try std.fmt.allocPrint(arena, "PROC IMPORT: DBMS={s} is not supported (CSV, DLM/TAB, XLSX/EXCEL)", .{dbms}));
         return;
     }
-    const bytes = io.readFileRaw(arena, path) orelse {
+    const bytes = (try io.readFileRaw(arena, path)) orelse {
         // BUG-procmissingfilerc (GH#21): an unreadable EXTERNAL file is a USER
         // error (D-009 rc 1), not an opensas gap — IMPORT is implemented, the
         // caller's DATAFILE= path is wrong or undelivered. Naming the path was
@@ -10593,7 +10594,8 @@ pub fn runImport(cx: ProcCtx, toks: []const Token) diag.Error!void {
             unsupported("PROC IMPORT: not an XLSX workbook (legacy binary .xls is not supported)");
             return;
         }
-        break :blk readXlsx(arena, bytes, out, sheet) catch {
+        break :blk readXlsx(arena, bytes, out, sheet) catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
             unsupported("PROC IMPORT: could not read the XLSX file");
             return;
         } orelse return; // readXlsx already printed a specific UNSUPPORTED

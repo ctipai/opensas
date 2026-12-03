@@ -911,9 +911,9 @@ pub fn bitConst(s: []const u8) ?f64 {
 }
 
 /// Hex-pair string → the raw bytes it encodes (`'534153'x` → "SAS").
-pub fn hexConst(arena: std.mem.Allocator, s: []const u8) ?[]const u8 {
+pub fn hexConst(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}!?[]const u8 {
     if (s.len == 0 or s.len % 2 != 0) return null;
-    const out = arena.alloc(u8, s.len / 2) catch return null;
+    const out = try arena.alloc(u8, s.len / 2);
     var k: usize = 0;
     while (k < s.len) : (k += 2) {
         const hi = std.fmt.charToDigit(s[k], 16) catch return null;
@@ -933,8 +933,8 @@ test "typed-constant conversions (G-const)" {
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try t.expectEqualStrings("SAS", hexConst(arena.allocator(), "534153").?);
-    try t.expect(hexConst(arena.allocator(), "5G") == null);
+    try t.expectEqualStrings("SAS", (try hexConst(arena.allocator(), "534153")).?);
+    try t.expect((try hexConst(arena.allocator(), "5G")) == null);
 }
 
 test "date/datetime literals window 2-digit years via YEARCUTOFF (BUG-date-literal-2digityear)" {

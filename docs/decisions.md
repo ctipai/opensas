@@ -517,3 +517,50 @@ header or function comment), with its guard and its check.
   output and look like normal results. `options nosyntaxcheck;` is the way to
   keep going. The reference SAS server used for comparisons is not batch mode:
   never use it to settle a difference of this kind.
+- D-035 A failed allocation ends the run: one line `ERROR: OutOfMemory`, exit 2.
+  [area: runtime] [files: src/oom.zig, src/main.zig]
+  Rule:  every allocator comes from `src/oom.zig`, which wraps its backing
+         allocator so a failed allocation calls the CLI's handler at once: it
+         prints the output and diagnostics so far, then `ERROR: OutOfMemory`
+         last, and exits 2 (an opensas limit, D-009). No later step runs and
+         no output of one is written. A `catch` never turns `OutOfMemory` into
+         a missing value, a blank, a 0 or "not found"; a site that cannot
+         return the error calls `oom.unrecoverable()`. The interpreter runs on a
+         thread whose 64 MiB stack is reserved up front, so the stack cannot
+         fail to grow under an address-space limit. A regex match that would
+         recurse past 48 MiB of that stack stops its step with an ERROR (the
+         pattern is too deep to match), never SIGSEGV. That covers a pattern
+         that backtracks deeply and one nested very deep that does not (16,000
+         nested groups: base gave a result). The bound is bytes of stack, so
+         a Debug build, whose frames are larger, stops at a shallower nesting
+         than a release build.
+  Except: without a handler (unit tests, the wasm build) the error propagates,
+         and there a site that cannot return it (`oom.unrecoverable()`, a
+         `catch unreachable`) panics.
+  Why:   a value computed without the memory it needed is a wrong value that
+         exits 0; the language gives a program no way to see the failure.
+  Check: `zig build oom -Doptimize=ReleaseFast` (tests/oom/oom_test.py, Linux).
+- D-036 A PRX id is valid only in the step whose PRXPARSE gave it, or, made in
+  open code, for the whole run.
+  [area: functions] [files: src/prx.zig, src/functions.zig, src/exec.zig, src/macro.zig]
+  Rule:  a PRX function or CALL routine given a numeric id that no PRXPARSE
+         of the running step gave (never given, an earlier step's, or a number
+         a pattern given as text used up) logs ERROR "Argument 1 to the <F>
+         function is not a valid regular expression id" and stops the step.
+         A missing id or one below 1 still gives a missing result. A step's
+         patterns are freed when it ends; id numbers keep counting across
+         steps, so the numbers PRXPARSE returns are unchanged. Every PRX call
+         given a pattern as text, CALL PRXFREE included, uses up an id number.
+  Except: an id `%SYSFUNC(PRXPARSE(...))` makes in open code (`%let rx=...`)
+         was made by no step: it lives for the run and every step can use it.
+         The run's setup pass expands the program once and throws the text
+         away, so such a PRXPARSE runs twice. The setup pass expands exactly
+         as the run does: its patterns work until it ends, then are dropped
+         (also when it ends by an error). Their id numbers stay used up, as
+         they always were, so only the id the program received is valid.
+  Why:   answering "no match" for an id that names nothing is a wrong value
+         at exit 0. Real SAS frees a step's regular expressions at its end; the
+         stopping ERROR is our choice for the use of an invalid id.
+  Check: tests/corpus/prx_id_scope.sas, prx_id_text_used.sas,
+         prx_sysfunc_id.sas, prx_free_text_id.sas, prx_sysfunc_pre_pass.sas,
+         prx_setup_*.sas.

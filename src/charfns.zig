@@ -734,7 +734,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
         var ci = false;
         var trim = false;
         if (args.len >= 3) {
-            const mods = toStr(ev, args[2]) catch "";
+            const mods = try toStr(ev, args[2]);
             for (mods) |m| switch (std.ascii.toLower(m)) {
                 'i' => ci = true,
                 't' => trim = true,
@@ -776,7 +776,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
         var trim = false;
         var invert = false;
         if (args.len >= 3) {
-            const mods = toStr(ev, args[2]) catch "";
+            const mods = try toStr(ev, args[2]);
             for (mods) |m| {
                 if (classMod(m)) |cc| {
                     if (ncls < classes.len) {

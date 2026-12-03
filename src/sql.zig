@@ -36,6 +36,7 @@
 //! in the referenced table); parent-side RESTRICT is not enforced.
 
 const std = @import("std");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const lex = @import("lexer.zig");
 const ast = @import("ast.zig");
 const diag = @import("diag.zig");
@@ -1732,7 +1733,8 @@ fn appendCheckCons(arena: std.mem.Allocator, diags: *diag.Diagnostics, cons: *st
     if (hasCase(p) and hasSubquery(p)) return caseSubqGap(diags, p);
     const desug = try desugarPredicates(arena, diags, p);
     var pp = pe.Parser.init(arena, try withEof(arena, desug), diags);
-    _ = pp.parseExpr() catch {
+    _ = pp.parseExpr() catch |perr| {
+        if (perr == error.OutOfMemory) return perr;
         try diags.report(.err, line, "PROC SQL: unsupported CHECK predicate (not enforced)", .{});
         return;
     };
@@ -2173,7 +2175,7 @@ fn runUpdate(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
             // bound to this row (loadForEval above), so column refs in arms resolve.
             const rhs = try substituteCase(arena, diags, &ev, rhs0);
             var p = pe.Parser.init(arena, try withEof(arena, rhs), diags);
-            const e = p.parseExpr() catch continue;
+            const e = p.parseExpr() catch |perr| if (perr == error.OutOfMemory) return perr else continue;
             if (ds.indexOf(asg[0].text)) |ci| cells[ci] = try coerceToColumn(arena, diags, asg[0].line, &ds.columns.items[ci], try ev.eval(e));
         }
         // BUG-sqlconstraints: keep the original row when the update would
@@ -2250,7 +2252,7 @@ fn evalConst(arena: std.mem.Allocator, diags: *diag.Diagnostics, toks: []const T
     var pdv = Pdv.init(arena);
     var ev: eval.Evaluator = .{ .arena = arena, .pdv = &pdv, .diags = diags, .call_fn = &sqlDispatch };
     var p = pe.Parser.init(arena, try withEof(arena, toks), diags);
-    const e = p.parseExpr() catch return Value.missing;
+    const e = p.parseExpr() catch |perr| if (perr == error.OutOfMemory) return perr else return Value.missing;
     return ev.eval(e);
 }
 
@@ -2986,7 +2988,8 @@ fn execSelect(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics,
     const split = try splitSetOps(arena, toks);
     if (split.arms.len == 1) {
         g_into_err = null;
-        const q = parseQuery(arena, toks) catch {
+        const q = parseQuery(arena, toks) catch |perr| {
+            if (perr == error.OutOfMemory) return perr;
             if (g_into_err) |e| {
                 // SAS 9.4: ERROR 22-322 (or 79-322), then the step goes NOEXEC —
                 // no later statement of this PROC SQL runs. ExecError ends the step.
@@ -3031,7 +3034,8 @@ fn execSelect(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics,
     var low_ops: std.ArrayList(SetOp) = .empty;
     var cur: ?Result = null;
     for (split.arms, 0..) |arm, idx| {
-        const q = parseQuery(arena, arm) catch {
+        const q = parseQuery(arena, arm) catch |perr| {
+            if (perr == error.OutOfMemory) return perr;
             unsupported("PROC SQL: unsupported SELECT");
             return null;
         };
@@ -4003,19 +4007,20 @@ fn computeAggExpr(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Datas
             // no Library here (computeAggExpr takes only the dataset + group): a
             // subquery inside the aggregated CASE is evalCase's loud rc-2 gap
             // (TODO-sqlcasesubqagg), not a silently-missing fold term.
-            vals[k] = evalCase(arena, null, diags, &ev, inner, null) catch Value.missing;
+            vals[k] = evalCase(arena, null, diags, &ev, inner, null) catch |perr| if (perr == error.OutOfMemory) return perr else Value.missing;
         }
     } else {
         var pdv = Pdv.init(arena);
         var ev: eval.Evaluator = .{ .arena = arena, .pdv = &pdv, .diags = diags, .call_fn = &sqlDispatch };
         var wp = pe.Parser.init(arena, try withEof(arena, arg), diags);
-        const expr = wp.parseExpr() catch {
+        const expr = wp.parseExpr() catch |perr| {
+            if (perr == error.OutOfMemory) return perr;
             unsupported("PROC SQL: unsupported aggregate argument expression");
             return Value.missing;
         };
         for (grp, 0..) |ri, k| {
             try loadForEval(&pdv, ds, ds.row(ri));
-            vals[k] = ev.eval(expr) catch Value.missing;
+            vals[k] = ev.eval(expr) catch |perr| if (perr == error.OutOfMemory) return perr else Value.missing;
         }
     }
     if (f == .count or f == .n or f == .nmiss) {
@@ -4215,7 +4220,8 @@ fn buildJoin(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
 /// be consumed as a whole or refused loudly.
 fn parseWholeSpan(arena: std.mem.Allocator, diags: *diag.Diagnostics, toks: []const Token, what: []const u8) diag.Error!?*const ast.Expr {
     var p = pe.Parser.init(arena, try withEof(arena, toks), diags);
-    const e = p.parseExpr() catch {
+    const e = p.parseExpr() catch |perr| {
+        if (perr == error.OutOfMemory) return perr;
         unsupported(try std.fmt.allocPrint(arena, "PROC SQL: unsupported {s} condition", .{what}));
         return null;
     };
@@ -4563,7 +4569,8 @@ fn substituteSubqueries(arena: std.mem.Allocator, lib: *Library, diags: *diag.Di
         // subquery is NOT correlated to the current outer context (BUG-sqlscalarsubqcard).
         const correlated = if (corr) |c| subqRefsOuter(orig_inner, c) else false;
         const inner = if (corr) |c| try correlateSubq(arena, orig_inner, c.ds, c.ri, c.table, c.alias) else orig_inner;
-        const sq = parseQuery(arena, inner) catch {
+        const sq = parseQuery(arena, inner) catch |perr| {
+            if (perr == error.OutOfMemory) return perr;
             try out.append(arena, toks[i]); // not a real subquery — leave the '(' be
             i += 1;
             continue;
@@ -4814,7 +4821,7 @@ fn trySemiJoin(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics
 
     // ---- inner query: plain single-table select with exactly `ref = ref` WHERE ----
     if (!atKw(sub, 0, "select")) return null;
-    const iq = parseQuery(arena, sub) catch return null;
+    const iq = parseQuery(arena, sub) catch |perr| if (perr == error.OutOfMemory) return perr else return null;
     if (iq.joins.len != 0 or iq.from_sub != null or iq.from_opts != null or iq.group_exprs.len != 0 or iq.having != null or iq.order.len != 0 or iq.into.len != 0) return null;
     const itbl = lib.find(iq.table) orelse return null;
     const iwhere = iq.where orelse return null;
@@ -5015,7 +5022,7 @@ fn detectScalarSubq(arena: std.mem.Allocator, lib: *Library, q: Query, ds: *Data
     if (j != expr_toks.len - 1) return null; // more than just `( … )` → not a pure scalar subquery
     const sub = expr_toks[1..j];
     if (!atKw(sub, 0, "select")) return null;
-    const iq = parseQuery(arena, sub) catch return null;
+    const iq = parseQuery(arena, sub) catch |perr| if (perr == error.OutOfMemory) return perr else return null;
     if (iq.joins.len != 0 or iq.from_sub != null or iq.from_opts != null or iq.group_exprs.len != 0 or iq.having != null or iq.order.len != 0 or iq.into.len != 0 or iq.distinct) return null;
     const itbl = lib.find(iq.table) orelse return null;
     const iwhere = iq.where orelse return null;
@@ -5723,7 +5730,7 @@ fn armTypeBit(ev: *eval.Evaluator, toks: []const Token) u2 {
 fn evalSpan(arena: std.mem.Allocator, diags: *diag.Diagnostics, ev: *eval.Evaluator, toks: []const Token) diag.Error!Value {
     const resolved = try substituteCase(arena, diags, ev, toks);
     var p = pe.Parser.init(arena, try withEof(arena, resolved), diags);
-    const expr = p.parseExpr() catch return Value.missing;
+    const expr = p.parseExpr() catch |perr| if (perr == error.OutOfMemory) return perr else return Value.missing;
     return ev.eval(expr);
 }
 
@@ -6308,7 +6315,7 @@ fn execGrouped(arena: std.mem.Allocator, lib: *Library, ds: *Dataset, diags: *di
                     (evalCase(arena, lib, diags, &ev, try substituteAggs(arena, diags, ds, if (hasSubquery(ct))
                         try substituteSubqueries(arena, lib, diags, ct, if (has_rows) RowCtx{ .ds = ds, .ri = reps.items[gi], .table = q.table, .alias = q.alias } else null)
                     else
-                        ct, grp), if (has_rows) RowCtx{ .ds = ds, .ri = reps.items[gi], .table = q.table, .alias = q.alias } else null) catch Value.missing)
+                        ct, grp), if (has_rows) RowCtx{ .ds = ds, .ri = reps.items[gi], .table = q.table, .alias = q.alias } else null) catch |perr| if (perr == error.OutOfMemory) return perr else Value.missing)
                 else if (o.idx) |ci|
                     (if (ci < cells.len) cells[ci] else Value.missing)
                 else nm: {
@@ -6572,7 +6579,7 @@ fn computeAgg(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Dataset, 
         for (grp) |ri| {
             const v = ds.row(ri)[ci];
             if (aggMissing(v)) continue; // COUNT/N skip missing (incl. blank char)
-            if (distinct and f == .count and !(distinctFirst(arena, &seen, v) catch return .{ .num = 0 })) continue;
+            if (distinct and f == .count and !(try distinctFirst(arena, &seen, v))) continue;
             n += 1;
         }
         // BUG-sqlnnmiss: N = non-missing count; NMISS = missing count of the group.
@@ -6604,7 +6611,7 @@ fn computeAgg(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Dataset, 
     // and fold them (VARDEF=DF, matching proc.zig). distinct is ignored, as SAS
     // applies DISTINCT only to COUNT.
     if (isStatAgg(f)) {
-        const xs = arena.alloc(f64, grp.len) catch return Value.missing;
+        const xs = try arena.alloc(f64, grp.len);
         var m: usize = 0;
         for (grp) |ri| {
             const x = toNum(ds.row(ri)[ci]);
@@ -6640,7 +6647,7 @@ fn computeAgg(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Dataset, 
         const v = ds.row(ri)[ci];
         const x = toNum(v);
         if (std.math.isNan(x)) continue;
-        if (dedup and !(distinctFirst(arena, &seen, v) catch return Value.missing)) continue;
+        if (dedup and !(try distinctFirst(arena, &seen, v))) continue;
         cnt += 1;
         sum += x;
         if (x < lo) lo = x;
@@ -6714,9 +6721,9 @@ fn orderRows(arena: std.mem.Allocator, diags: *diag.Diagnostics, res: *Result, o
             if (has_expr) for (res.cols, row) |c, v| try bindCol(&pdv, c.name, c.type, c.len, v);
             for (order, 0..) |o, oi| {
                 kv[ri][oi] = if (o.case_toks) |ct|
-                    (evalCase(arena, null, diags, &ev, ct, null) catch Value.missing) // subquery-free: guarded above
+                    (evalCase(arena, null, diags, &ev, ct, null) catch |perr| if (perr == error.OutOfMemory) return perr else Value.missing) // subquery-free: guarded above
                 else if (o.expr_toks) |et|
-                    (evalExprItem(arena, diags, &ev, et) catch Value.missing)
+                    (evalExprItem(arena, diags, &ev, et) catch |perr| if (perr == error.OutOfMemory) return perr else Value.missing)
                 else if (o.idx) |ci|
                     (if (ci < row.len) row[ci] else Value.missing)
                 else nm: {
@@ -6880,14 +6887,14 @@ fn reportFlush(arena: std.mem.Allocator, out: *std.ArrayList(u8), line: *std.Arr
 fn groupItemToks(arena: std.mem.Allocator, it: Item) ?[]const Token {
     if (it.expr_toks) |e| return e;
     if (it.case_toks) |c| {
-        const toks = arena.alloc(Token, c.len + 2) catch return null;
+        const toks = arena.alloc(Token, c.len + 2) catch oom.unrecoverable(); // null would read "an aggregate item"
         toks[0] = .{ .tag = .name, .text = "case", .line = 0 };
         @memcpy(toks[1 .. 1 + c.len], c);
         toks[toks.len - 1] = .{ .tag = .name, .text = "end", .line = 0 };
         return toks;
     }
     if (it.col) |col| {
-        const one = arena.alloc(Token, 1) catch return null;
+        const one = arena.alloc(Token, 1) catch oom.unrecoverable();
         one[0] = .{ .tag = .name, .text = col, .line = 0 };
         return one;
     }

@@ -128,6 +128,7 @@ pub const sgscatter = @import("stat/sgscatter.zig");
 pub const proc = @import("proc.zig");
 pub const macro = @import("macro.zig");
 pub const sql = @import("sql.zig");
+pub const oom = @import("oom.zig");
 
 test {
     _ = @import("stat/nloptions.zig");
@@ -358,4 +359,5 @@ test {
     _ = @import("macro.zig");
     _ = @import("sysfunc_args.zig");
     _ = @import("sql.zig");
+    _ = @import("oom.zig");
 }

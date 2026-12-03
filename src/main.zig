@@ -27,16 +27,80 @@ const build_options = @import("build_options"); // build.zig: `-Dversion=` / git
 const Token = sas.lexer.Token;
 const max_file: Io.Limit = .limited(1 << 31);
 
-pub fn main(init: std.process.Init) !void {
-    const a = init.arena.allocator();
-    const io = init.io;
+/// The run's stack, reserved whole before the program runs. The main thread's
+/// stack grows on demand, and under an address-space limit (`RLIMIT_AS`) a
+/// growth the kernel refuses is a SIGSEGV, not an error the run can report:
+/// a deep regex backtrack or parse late in a run ended that way. A thread stack
+/// is mapped in full when the thread starts, so a limit too small for it fails
+/// there, as `ERROR: OutOfMemory`. Same size as build.zig's `parser_stack`.
+const run_stack: usize = 64 << 20;
 
-    const args = try init.minimal.args.toSlice(a);
+/// Everything the program needs comes from `sas.oom`'s allocators, so a failed
+/// allocation anywhere (the standard library's environment and Io setup
+/// included) ends the run through `outOfMemory`. `std.process.Init` would set
+/// those up with allocators that print a lower-case `error: OutOfMemory` and
+/// exit 1 instead; `Init.Minimal` leaves them to us.
+pub fn main(init: std.process.Init.Minimal) !void {
+    sas.oom.handler = &outOfMemory;
+    var arena_state = std.heap.ArenaAllocator.init(sas.oom.page);
+    const a = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init(sas.oom.general, .{ .argv0 = .init(init.args), .environ = init.environ });
+    const io = threaded.io();
+    g_live_io = io;
+    var environ_map = std.process.Environ.createMap(init.environ, sas.oom.general) catch |e| switch (e) {
+        error.OutOfMemory => outOfMemory(),
+        else => return e,
+    };
+    const args = init.args.toSlice(a) catch outOfMemory();
+    // A match may recurse through most of the interpreter's stack; the rest
+    // is left for the interpreter's own frames around it.
+    sas.functions.setRegexStackLimit(run_stack - (16 << 20));
+
+    var rc: u8 = 0;
+    const th = std.Thread.spawn(.{ .stack_size = run_stack, .allocator = a }, runMain, .{ a, io, args, &environ_map, &rc }) catch |e| switch (e) {
+        error.OutOfMemory => outOfMemory(),
+        else => return e,
+    };
+    th.join();
+    if (rc != 0) std.process.exit(rc);
+}
+
+fn runMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map: *std.process.Environ.Map, rc: *u8) void {
+    rc.* = cliMain(a, io, args, environ_map) catch |e| {
+        if (e == error.OutOfMemory) outOfMemory();
+        std.debug.print("error: {t}\n", .{e});
+        std.process.exit(1);
+    };
+}
+
+/// The run's output buffer, diagnostics and Io, for `outOfMemory` to print.
+var g_live_out: ?*const std.ArrayList(u8) = null;
+var g_live_diags: ?*const sas.diag.Diagnostics = null;
+var g_live_io: ?Io = null;
+
+/// A failed allocation ends the run (`sas.oom`). Print what the run had — the
+/// program output so far, then the diagnostics — and one `ERROR: OutOfMemory`
+/// line last, then exit 2 (D-009: an opensas limit, not the user's program).
+/// Nothing here allocates; a failure while printing cannot re-enter.
+fn outOfMemory() noreturn {
+    sas.oom.handler = null;
+    if (g_live_io) |io| if (g_live_out) |o| {
+        var buf: [4096]u8 = undefined;
+        var fw = stdoutWriter(io, &buf);
+        fw.interface.writeAll(o.items) catch {};
+        fw.interface.flush() catch {};
+    };
+    if (g_live_diags) |d| d.dump();
+    std.debug.print("ERROR: OutOfMemory\n", .{});
+    std.process.exit(2);
+}
+
+fn cliMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map: *std.process.Environ.Map) !u8 {
     // Parse `--sasautos <dir>` (autocall library) anywhere in the args; the first
     // non-flag arg is the input `.sas`. `$SASAUTOS` is the fallback.
     var file: ?[]const u8 = null;
     var graphics_dir: ?[]const u8 = null;
-    var sasautos: ?[]const u8 = init.environ_map.get("SASAUTOS");
+    var sasautos: ?[]const u8 = environ_map.get("SASAUTOS");
     var log_path: ?[]const u8 = null;
     var ai: usize = 1;
     while (ai < args.len) : (ai += 1) {
@@ -72,26 +136,34 @@ pub fn main(init: std.process.Init) !void {
             var vfw = stdoutWriter(io, &vbuf);
             vfw.interface.print("opensas {s}\n", .{build_options.version}) catch {};
             vfw.interface.flush() catch {};
-            return;
+            return 0;
         } else if (file == null) {
             file = args[ai];
         }
     }
     if (file == null) {
         std.debug.print("usage: opensas [--sasautos <dir>] [--graphics-dir <dir>] [--log <file>] <file.sas>\n", .{});
-        return;
+        return 0;
     }
     if (log_path) |lp| redirectLog(io, lp);
     sas.macro.setAutocallDir(sasautos);
 
     const src = Io.Dir.cwd().readFileAlloc(io, file.?, a, max_file) catch |e| {
+        if (e == error.OutOfMemory) outOfMemory();
+        // No program ran: a missing or unreadable file is the caller's error (1).
         std.debug.print("sas: cannot read {s} ({t})\n", .{ file.?, e });
-        return;
+        return 1;
     };
 
     var diags = sas.diag.Diagnostics.init(a);
     var out: std.ArrayList(u8) = .empty;
+    g_live_out = &out;
+    g_live_diags = &diags;
     interpretNative(a, &out, &diags, src, io, graphics_dir) catch |e| {
+        // An OutOfMemory that reaches here did not come from a failed allocation
+        // (that ends the run in `sas.oom`): a size computation that overflowed
+        // reports it. It ends the run the same way, whatever else was reported.
+        if (e == error.OutOfMemory) outOfMemory();
         // A propagated lex/parse/exec error already recorded a located diagnostic
         // via diags.fail() — render() below prints `ERROR(Ln): …`. Only emit the
         // bare error-name line when NO diagnostic carries the detail (e.g.
@@ -111,8 +183,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (diags.count() > 0) std.debug.print("{s}", .{try diags.render()});
 
-    const rc = processExitCode(&diags);
-    if (rc != 0) std.process.exit(rc);
+    return processExitCode(&diags);
 }
 
 /// `--log <file>`: point stdout AND stderr at one file, created or truncated.
@@ -271,7 +342,11 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     // on runtime macro timing, so this side-effect-free pass is safe and avoids
     // double-loading per chunk.
     var junk = sas.diag.Diagnostics.init(a);
-    const setup_expanded = sas.macro.expand(a, src, &junk) catch "";
+    const setup_expanded = blk: {
+        sas.functions.setPrxPrePass(true);
+        defer sas.functions.setPrxPrePass(false); // on every way out, an error too
+        break :blk sas.macro.expand(a, src, &junk) catch |e| if (e == error.OutOfMemory) return e else "";
+    };
     // GH#17 ISS-macrolinemap: if the macro processor transformed the source at all,
     // every line the run reports is a POST-EXPANSION offset (macro bodies/%do add
     // newlines the source never had), so diag marks those positions `(expanded Lnn)`
@@ -279,7 +354,7 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     // source/macro file. A no-op macro pass (plain program) leaves expanded==src, so
     // ordinary syntax errors keep their true, unmarked source line.
     diags.expansion_space = !std.mem.eql(u8, src, setup_expanded);
-    var setup_toks = sas.lexer.tokenize(a, setup_expanded, &junk) catch &[_]Token{};
+    var setup_toks = sas.lexer.tokenize(a, setup_expanded, &junk) catch |e| if (e == error.OutOfMemory) return e else &[_]Token{};
     // Mutable at runtime: an EXECUTED libname statement re-binds its libref for
     // every later step (GAP-proccopy); the setup pass holds FIRST declarations,
     // which the preloading below uses.
@@ -847,7 +922,7 @@ fn loadFmtCatalogs(a: std.mem.Allocator, toks: []const Token, librefs: []const L
             lr.dir
         else
             try std.fmt.allocPrint(a, "{s}/formats.sas7bcat", .{lr.dir});
-        const bytes = sas.io.readFileRaw(a, path) orelse continue; // no catalog there
+        const bytes = (try sas.io.readFileRaw(a, path)) orelse continue; // no catalog there
         const ufs = sas.sas7bcat.read(a, bytes) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             // A present-but-unparseable catalog is an opensas gap — fail loud.
@@ -1066,6 +1141,15 @@ fn splitTwoLevel(librefs: []const Libref, name: []const u8) ?struct { lr: Libref
 /// (NOTE-truncreadmsg), recorded in `damaged` so later passes neither re-read
 /// nor re-report it, and the .err trips syntax-check mode before the step runs
 /// — the misleading downstream "does not exist" never prints.
+/// A whole file, or null when it cannot be opened or read. Running out of
+/// memory reading it is an error: a member that is there never loads as absent.
+fn readIfThere(io: Io, path: []const u8, a: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+    return Io.Dir.cwd().readFileAlloc(io, path, a, max_file) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
 fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, toks: []const Token, loaded_ro: *std.ArrayList(*sas.dataset.Dataset), damaged: *std.StringHashMap(void), diags: *sas.diag.Diagnostics) !void {
     for (toks, 0..) |t, i| {
         if (t.tag != .name) continue;
@@ -1080,7 +1164,7 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
         // this it built `real.sas7bdat/x.sas7bdat`, missed, and no-op'd exactly
         // like a bogus path.)
         if (sas.io.endsWithIgnoreCase(two.lr.dir, ".sas7bdat") or sas.io.endsWithIgnoreCase(two.lr.dir, ".xpt")) {
-            if (Io.Dir.cwd().readFileAlloc(io, two.lr.dir, a, max_file)) |bytes| {
+            if (try readIfThere(io, two.lr.dir, a)) |bytes| {
                 // BUG-filelibrefmember (F6): the file holds ONE member — serve it
                 // only under the name stamped in it (XPT DSCRPTR) or, for
                 // sas7bdat, its filename stem. A mismatch skips the load, so the
@@ -1100,9 +1184,9 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                             // FILE-libref read too.
                             const dot = std.mem.lastIndexOfScalar(u8, two.lr.dir, '.') orelse two.lr.dir.len;
                             const lpath = try std.fmt.allocPrint(a, "{s}{s}", .{ two.lr.dir[0..dot], sas.io.label_ext });
-                            if (Io.Dir.cwd().readFileAlloc(io, lpath, a, max_file)) |lb| {
+                            if (try readIfThere(io, lpath, a)) |lb| {
                                 try sas.io.applyLabelSidecar(a, ds, lb);
-                            } else |_| {}
+                            }
                             try lib.putInput(t.text, ds); // GH#15: preloading a readonly INPUT is a legal read
                             try loaded_ro.append(a, ds);
                         }
@@ -1120,7 +1204,7 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                         },
                     }
                 }
-            } else |_| {}
+            }
             continue;
         }
 
@@ -1128,14 +1212,14 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
         // engine from its extension (`dir/member.csv|.xpt|.sas7bdat`).
         for (sas.io.member_exts) |ext| {
             const path = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ two.lr.dir, two.ds, ext });
-            const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, max_file) catch continue;
+            const bytes = (try readIfThere(io, path, a)) orelse continue;
             if (sas.io.readByExt(a, path, bytes, t.text)) |maybe| {
                 if (maybe) |ds| {
                     // apply the `.labels` sidecar written alongside the data, if any
                     const lpath = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ two.lr.dir, two.ds, sas.io.label_ext });
-                    if (Io.Dir.cwd().readFileAlloc(io, lpath, a, max_file)) |lb| {
+                    if (try readIfThere(io, lpath, a)) |lb| {
                         try sas.io.applyLabelSidecar(a, ds, lb);
-                    } else |_| {}
+                    }
                     try lib.putInput(t.text, ds); // GH#15: preloading a readonly INPUT is a legal read
                     try loaded_ro.append(a, ds); // read-only input — not re-written unless replaced
                     break;
@@ -2729,7 +2813,7 @@ const DataOut = struct { name: []const u8, opt_toks: []const Token };
 /// throw away every EARLIER step's disk output too.
 /// Returns true when the member was registered (false: withheld, the survivor stays).
 fn commitOut(a: std.mem.Allocator, lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, name: []const u8, ds: *sas.dataset.Dataset, stopped: bool) sas.diag.Error!bool {
-    if (stopped and memberExists(lib, name)) {
+    if (stopped and try memberExists(lib, name)) {
         const qual = if (std.mem.indexOfScalar(u8, name, '.') != null)
             name
         else
@@ -2747,8 +2831,8 @@ fn commitOut(a: std.mem.Allocator, lib: *sas.exec.Library, diags: *sas.diag.Diag
 /// EARLIER RUN is invisible to `lib.find` — and that is exactly the case where
 /// replacing it destroys real data. Reuses BUG-existdisk's probe rather than a
 /// second one.
-fn memberExists(lib: *sas.exec.Library, name: []const u8) bool {
-    return lib.find(name) != null or sas.functions.memberOnDisk(name);
+fn memberExists(lib: *sas.exec.Library, name: []const u8) error{OutOfMemory}!bool {
+    return lib.find(name) != null or try sas.functions.memberOnDisk(name);
 }
 
 /// Parse a DATA-step body and execute it into a fresh dataset, capturing its
@@ -2819,6 +2903,8 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
         xds[i] = xd;
     }
     ex.extra_outs = xds;
+    defer sas.functions.endStep(); // the step's compiled patterns end with it
+    defer ex.endStep(); // and its hash objects
     try ex.run(program, ds);
 
     try out.appendSlice(a, ex.log.items);
@@ -6863,12 +6949,18 @@ test "QL-D2: prx/dsfns/hashing globals reset per run — stale handles die, not 
             "data _null_; p=prxparse('/abc/'); d=open('work.x'); h=hashing_init('MD5'); put p= d= h=; run;", null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "p=1 d=1 h=1") != null); // handles live in run 1
     // Run 2 (same process): every stale handle-1 must be dead. Without the
-    // per-run reset, prxmatch=1 (stale pattern matches), fetch=0 (reads run 1's
-    // freed Library), hashing_term=hex digest.
+    // per-run reset, fetch=0 (reads run 1's freed Library), hashing_term=hex
+    // digest, and prxmatch=1 (stale pattern matches).
     out.clearRetainingCapacity();
     try interpret(a, &out, &diags,
-        "data _null_; m=prxmatch(1,'abc'); f=fetch(1); t=hashing_term(1); put m= f= t=; run;", null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "m=0 f=-1 t=.") != null);
+        "data _null_; f=fetch(1); t=hashing_term(1); put f= t=; run;", null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "f=-1 t=.") != null);
+    // A stale PRX id is an id no pattern has: an ERROR that stops the step.
+    out.clearRetainingCapacity();
+    var d2 = sas.diag.Diagnostics.init(a);
+    try interpret(a, &out, &d2, "data _null_; m=prxmatch(1,'abc'); put m=; run;", null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "m=") == null);
+    try std.testing.expect(d2.hasErrors());
 }
 
 test "BUG-barepctundef: undefined bare %word warns+drops, no LexError halts the pipeline" {
@@ -7462,18 +7554,19 @@ test "GAP-filenameref: FILENAME fileref resolves for INFILE and FILE; PIPE fails
     defer arena.deinit();
     const a = arena.allocator();
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const path = "/tmp/opensas_gap_filenameref.txt";
-    defer Io.Dir.cwd().deleteFile(io_, path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(a, &tmp, "filenameref.txt");
     var diags = sas.diag.Diagnostics.init(a);
     var out: std.ArrayList(u8) = .empty;
     // `file REF;` writes through the fileref, `infile REF;` reads it back.
-    try interpret(a, &out, &diags,
-        "filename piomf \"/tmp/opensas_gap_filenameref.txt\";\n" ++
+    try interpret(a, &out, &diags, try std.fmt.allocPrint(a,
+        "filename piomf \"{s}\";\n" ++
             "data _null_; file piomf; put \"via fileref\"; run;\n" ++
             // STAT-INPUT-001: TRUNCOVER — real SAS 9.4 reads this 11-byte record
             // with `$20.` under default FLOWOVER as LOST CARD (0 observations).
             "data back; infile piomf truncover; input line $20.; run;\n" ++
-            "proc print data=back; run;\n", io_);
+            "proc print data=back; run;\n", .{path}), io_);
     try std.testing.expect(!diags.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, out.items, "via fileref") != null);
     // a re-declaration re-binds the fileref (no duplicate-slot leak)
@@ -8229,7 +8322,10 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     defer arena.deinit();
     const a = arena.allocator();
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const lr = Libref{ .name = "o", .dir = "/tmp/opensas_0col", .readonly = false };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpPath(a, &tmp, "");
+    const lr = Libref{ .name = "o", .dir = dir, .readonly = false };
 
     // 0 columns: real SAS CREATES the set with a bare NOTE (Macro Language Ref,
     // SYSDATASTEPPHASE ex. 2, printed p. 246/pdf 261 — "NOTE: The data set
@@ -8242,16 +8338,14 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     const empty = try a.create(sas.dataset.Dataset);
     empty.* = sas.dataset.Dataset.init(a, "o.empty");
     try empty.appendRow(&.{});
-    // A leftover from an earlier run would make the two absence assertions below
-    // pass or fail for the wrong reason — start from a known-clean directory.
-    Io.Dir.cwd().deleteFile(io_, "/tmp/opensas_0col/empty.sas7bdat") catch {};
-    Io.Dir.cwd().deleteFile(io_, "/tmp/opensas_0col/empty.csv") catch {};
+    // The test's own folder starts empty, so the two absence assertions below
+    // cannot pass or fail on a leftover from an earlier run.
     g_failed = false;
     g_test_last_err = "";
     try writeMember(a, io_, lr, "empty", empty);
     try std.testing.expect(g_failed); // → exit 2 (D-009 gap), never exit 0
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "0-variable") != null);
-    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, "/tmp/opensas_0col/empty.sas7bdat", .{}));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, try tmpPath(a, &tmp, "empty.sas7bdat"), .{}));
 
     // BUG-csvzerocolphantom: NEITHER file may exist. The CSV used to be written
     // as two bytes ("\n\n") that reloaded as one phantom VAR1 column with 0
@@ -8260,7 +8354,7 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     // writer refuses and the sidecar is no longer created; that reload lie is
     // pinned directly on the two bytes by io.zig's BUG-csvzerocolphantom test,
     // so it stays proven rather than merely asserted here.
-    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, "/tmp/opensas_0col/empty.csv", .{}));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, try tmpPath(a, &tmp, "empty.csv"), .{}));
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "does NOT survive") != null);
 
     // Control: a normal 1-column member must NOT move — writes, no fail-loud.
@@ -8271,7 +8365,7 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     g_failed = false;
     try writeMember(a, io_, lr, "ctrl", ctrl);
     try std.testing.expect(!g_failed);
-    const s7 = try Io.Dir.cwd().readFileAlloc(io_, "/tmp/opensas_0col/ctrl.sas7bdat", a, max_file);
+    const s7 = try Io.Dir.cwd().readFileAlloc(io_, try tmpPath(a, &tmp, "ctrl.sas7bdat"), a, max_file);
     const back = try sas.io.readSas7bdat(a, s7, "o.ctrl"); // and it reads back
     try std.testing.expectEqual(@as(usize, 1), back.columns.items.len);
     g_failed = false; // leave the global clean for later tests
@@ -8284,6 +8378,12 @@ test "BUG-iostreamclobber: stdout writer is STREAMING, never positional" {
     var buf: [64]u8 = undefined;
     const w = stdoutWriter(std.testing.io, &buf);
     try std.testing.expect(w.mode == .streaming);
+}
+
+/// A path in a test's own folder (`std.testing.tmpDir`), so two test runs at
+/// once never share a file.
+fn tmpPath(a: std.mem.Allocator, tmp: *const std.testing.TmpDir, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, ".zig-cache/tmp/{s}{s}{s}", .{ &tmp.sub_path, if (name.len == 0) "" else "/", name });
 }
 
 fn diagHas(d: *const sas.diag.Diagnostics, needle: []const u8) bool {
@@ -8305,12 +8405,11 @@ test "FILE libref serves only the file's own member name + applies sibling .labe
     try ds.appendRow(&.{ .{ .str = "S1" }, .{ .num = 34 } });
     ds.setLabel("usubjid", "Unique Subject");
     ds.setFormat("age", "3.");
-    const s7 = "/tmp/flm_ae.sas7bdat";
-    const s7l = "/tmp/flm_ae.labels";
-    const xp = "/tmp/opensas_flm.xpt";
-    defer Io.Dir.cwd().deleteFile(io_, s7) catch {};
-    defer Io.Dir.cwd().deleteFile(io_, s7l) catch {};
-    defer Io.Dir.cwd().deleteFile(io_, xp) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s7 = try tmpPath(a, &tmp, "flm_ae.sas7bdat");
+    const s7l = try tmpPath(a, &tmp, "flm_ae.labels");
+    const xp = try tmpPath(a, &tmp, "opensas_flm.xpt");
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = s7, .data = try sas.io.writeSas7bdat(a, &ds) });
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = s7l, .data = (try sas.io.labelSidecar(a, &ds)).? });
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = xp, .data = try sas.io.writeXport(a, &ds) });
@@ -8319,12 +8418,12 @@ test "FILE libref serves only the file's own member name + applies sibling .labe
     //    format) survives a FILE-libref read, as on the directory path (F9).
     var out: std.ArrayList(u8) = .empty;
     var d1 = sas.diag.Diagnostics.init(a);
-    try interpret(a, &out, &d1,
-        "libname f \"/tmp/flm_ae.sas7bdat\";\n" ++
+    try interpret(a, &out, &d1, try std.fmt.allocPrint(a,
+        "libname f \"{s}\";\n" ++
             "data back; set f.flm_ae; run;\n" ++
             "data _null_; dsid=open(\"back\");\n" ++
             "  l=varlabel(dsid,1); fm=varfmt(dsid,2);\n" ++
-            "  put \"LBL=\" l; put \"FMT=\" fm; rc=close(dsid); run;\n", io_);
+            "  put \"LBL=\" l; put \"FMT=\" fm; rc=close(dsid); run;\n", .{s7}), io_);
     try std.testing.expect(!d1.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, out.items, "LBL=Unique Subject") != null); // label survived
     try std.testing.expect(std.mem.indexOf(u8, out.items, "FMT=3.") != null); // format survived
@@ -8333,8 +8432,8 @@ test "FILE libref serves only the file's own member name + applies sibling .labe
     //    refused, so SET fails loud like any absent member (captured diag).
     out.clearRetainingCapacity();
     var d2 = sas.diag.Diagnostics.init(a);
-    try interpret(a, &out, &d2,
-        "libname f \"/tmp/flm_ae.sas7bdat\";\ndata nope; set f.zzz_nonexistent; run;\n", io_);
+    try interpret(a, &out, &d2, try std.fmt.allocPrint(a,
+        "libname f \"{s}\";\ndata nope; set f.zzz_nonexistent; run;\n", .{s7}), io_);
     try std.testing.expect(d2.hasErrors());
     try std.testing.expect(diagHas(&d2, "File f.zzz_nonexistent does not exist"));
 
@@ -8342,13 +8441,13 @@ test "FILE libref serves only the file's own member name + applies sibling .labe
     //    stem is "opensas_flm", and `x.opensas_flm` is refused.
     out.clearRetainingCapacity();
     var d3 = sas.diag.Diagnostics.init(a);
-    try interpret(a, &out, &d3,
-        "libname x \"/tmp/opensas_flm.xpt\";\ndata back; set x.flm; run;\n", io_);
+    try interpret(a, &out, &d3, try std.fmt.allocPrint(a,
+        "libname x \"{s}\";\ndata back; set x.flm; run;\n", .{xp}), io_);
     try std.testing.expect(!d3.hasErrors());
     out.clearRetainingCapacity();
     var d4 = sas.diag.Diagnostics.init(a);
-    try interpret(a, &out, &d4,
-        "libname x \"/tmp/opensas_flm.xpt\";\ndata nope; set x.opensas_flm; run;\n", io_);
+    try interpret(a, &out, &d4, try std.fmt.allocPrint(a,
+        "libname x \"{s}\";\ndata nope; set x.opensas_flm; run;\n", .{xp}), io_);
     try std.testing.expect(diagHas(&d4, "does not exist"));
 }
 
@@ -8357,8 +8456,9 @@ test "F7(a): a second member into one XPORT libref fails loud and the first memb
     defer arena.deinit();
     const a = arena.allocator();
     const io_ = std.Io.Threaded.global_single_threaded.io();
-    const xp = "/tmp/f7a_multi.xpt";
-    defer Io.Dir.cwd().deleteFile(io_, xp) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const xp = try tmpPath(a, &tmp, "f7a_multi.xpt");
 
     // The silent-wrong repro: two members through one .xpt libref used to exit
     // 0 with ONLY the second on disk. Now the second is refused LOUDLY
@@ -8367,10 +8467,10 @@ test "F7(a): a second member into one XPORT libref fails loud and the first memb
     var d = sas.diag.Diagnostics.init(a);
     g_failed = false;
     g_test_last_err = "";
-    try interpret(a, &out, &d,
-        "libname o xport \"/tmp/f7a_multi.xpt\";\n" ++
+    try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+        "libname o xport \"{s}\";\n" ++
             "data o.one; x=1; run;\n" ++
-            "data o.two; y=2; run;\n", io_);
+            "data o.two; y=2; run;\n", .{xp}), io_);
     try std.testing.expect(g_failed);
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "already holds member one") != null);
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "member two NOT written") != null);
@@ -8388,8 +8488,8 @@ test "F7(a): a second member into one XPORT libref fails loud and the first memb
     var d2 = sas.diag.Diagnostics.init(a);
     g_failed = false;
     g_test_last_err = "";
-    try interpret(a, &out, &d2,
-        "libname o xport \"/tmp/f7a_multi.xpt\";\ndata o.one; x=99; run;\n", io_);
+    try interpret(a, &out, &d2, try std.fmt.allocPrint(a,
+        "libname o xport \"{s}\";\ndata o.one; x=99; run;\n", .{xp}), io_);
     try std.testing.expect(!g_failed);
     try std.testing.expect(!d2.hasErrors());
 }
@@ -8615,15 +8715,16 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     const a = arena.allocator();
     const io_ = std.Io.Threaded.global_single_threaded.io();
 
-    // Build truncated members from real fixture bytes (hermetic), in /tmp like
-    // the F7/FLM tests, deleted on exit.
+    // Build truncated members from real fixture bytes (hermetic), in the
+    // test's own folder like the F7/FLM tests, deleted on exit.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpPath(a, &tmp, "");
     const s7 = try Io.Dir.cwd().readFileAlloc(io_, "tests/corpus/includes/dslabel/d.sas7bdat", a, max_file);
-    const s7p = "/tmp/opensas_lb_trunc.sas7bdat";
-    defer Io.Dir.cwd().deleteFile(io_, s7p) catch {};
+    const s7p = try tmpPath(a, &tmp, "opensas_lb_trunc.sas7bdat");
     try std.testing.expect(sas.io.writeFileRaw(s7p, s7[0..200]));
     const xp = try Io.Dir.cwd().readFileAlloc(io_, "tests/corpus/includes/pc_ae.xpt", a, max_file);
-    const xpp = "/tmp/opensas_lb_trunc.xpt";
-    defer Io.Dir.cwd().deleteFile(io_, xpp) catch {};
+    const xpp = try tmpPath(a, &tmp, "opensas_lb_trunc.xpt");
     try std.testing.expect(sas.io.writeFileRaw(xpp, xp[0..400]));
 
     // 1) FILE-libref, truncated sas7bdat: ONE truthful ERROR naming the real
@@ -8632,8 +8733,8 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     {
         var out: std.ArrayList(u8) = .empty;
         var d = sas.diag.Diagnostics.init(a);
-        try interpret(a, &out, &d,
-            "libname f \"/tmp/opensas_lb_trunc.sas7bdat\";\ndata d; set f.opensas_lb_trunc; put \"RAN\"; run;\n", io_);
+        try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+            "libname f \"{s}\";\ndata d; set f.opensas_lb_trunc; put \"RAN\"; run;\n", .{s7p}), io_);
         try std.testing.expect(d.hasErrors());
         try std.testing.expect(diagHas(&d, "the file exists but is damaged or truncated"));
         try std.testing.expect(!diagHas(&d, "does not exist"));
@@ -8647,8 +8748,8 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     {
         var out: std.ArrayList(u8) = .empty;
         var d = sas.diag.Diagnostics.init(a);
-        try interpret(a, &out, &d,
-            "libname x \"/tmp/opensas_lb_trunc.xpt\";\ndata d; set x.opensas_lb_trunc; run;\n", io_);
+        try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+            "libname x \"{s}\";\ndata d; set x.opensas_lb_trunc; run;\n", .{xpp}), io_);
         try std.testing.expect(d.hasErrors());
         try std.testing.expect(diagHas(&d, "the file exists but is damaged or truncated"));
         try std.testing.expect(!diagHas(&d, "does not exist"));
@@ -8656,16 +8757,14 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     // 3) DIR-libref: a damaged .sas7bdat must NOT silently fall through to a
     //    stale .csv sidecar of the same member (D-002) — loud, csv never read.
     {
-        const dp = "/tmp/opensas_lb_dd.sas7bdat";
-        defer Io.Dir.cwd().deleteFile(io_, dp) catch {};
+        const dp = try tmpPath(a, &tmp, "opensas_lb_dd.sas7bdat");
         try std.testing.expect(sas.io.writeFileRaw(dp, s7[0..200]));
-        const cp = "/tmp/opensas_lb_dd.csv";
-        defer Io.Dir.cwd().deleteFile(io_, cp) catch {};
+        const cp = try tmpPath(a, &tmp, "opensas_lb_dd.csv");
         try std.testing.expect(sas.io.writeFileRaw(cp, "x\nSENTINEL_CSV_ROW\n"));
         var out: std.ArrayList(u8) = .empty;
         var d = sas.diag.Diagnostics.init(a);
-        try interpret(a, &out, &d,
-            "libname t \"/tmp\";\ndata d; set t.opensas_lb_dd; run;\nproc print data=d noobs; run;\n", io_);
+        try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+            "libname t \"{s}\";\ndata d; set t.opensas_lb_dd; run;\nproc print data=d noobs; run;\n", .{dir}), io_);
         try std.testing.expect(d.hasErrors());
         try std.testing.expect(diagHas(&d, "the file exists but is damaged or truncated"));
         try std.testing.expect(std.mem.indexOf(u8, out.items, "SENTINEL_CSV_ROW") == null);
@@ -8675,8 +8774,8 @@ test "NOTE-truncreadmsg: a truncated sas7bdat/xpt member reports 'damaged or tru
     {
         var out: std.ArrayList(u8) = .empty;
         var d = sas.diag.Diagnostics.init(a);
-        try interpret(a, &out, &d,
-            "libname t \"/tmp\";\ndata d; set t.opensas_lb_absent; run;\n", io_);
+        try interpret(a, &out, &d, try std.fmt.allocPrint(a,
+            "libname t \"{s}\";\ndata d; set t.opensas_lb_absent; run;\n", .{dir}), io_);
         try std.testing.expect(d.hasErrors());
         try std.testing.expect(diagHas(&d, "does not exist"));
         try std.testing.expect(!diagHas(&d, "damaged or truncated"));

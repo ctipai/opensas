@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const calendar = @import("calendar.zig");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const assert = std.debug.assert;
 const Value = @import("value.zig").Value;
 const pdv = @import("pdv.zig"); // sasParseFloat (import cycle is fine — Zig is lazy)
@@ -147,7 +148,7 @@ fn buildIndex(c: []const UserFmt) void {
     idx_arena = null;
     fmt_index = &.{};
     if (c.len == 0) return;
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var arena = std.heap.ArenaAllocator.init(oom.page);
     const a = arena.allocator();
     const idx = a.alloc(FmtIndex, c.len) catch {
         arena.deinit();

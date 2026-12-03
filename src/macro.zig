@@ -24,6 +24,7 @@
 //!     subset. No `&&` indirection, autocall, or string-aware keyword scanning.
 
 const std = @import("std");
+const oom = @import("oom.zig"); // every allocator ends the run on a failed allocation
 const diag = @import("diag.zig");
 const lex = @import("lexer.zig"); // bindVars re-resolves &vars inside string tokens
 const functions = @import("functions.zig"); // %sysfunc routes to the DATA-step table
@@ -438,7 +439,7 @@ const State = struct {
         for (st.scopes.items) |*fr| {
             for (fr.vars.items) |*sv| {
                 if (!std.mem.eql(u8, sv.name, lname)) continue;
-                sv.prev = st.a.dupe(u8, val) catch return false;
+                sv.prev = st.a.dupe(u8, val) catch oom.unrecoverable(); // false would read "no such local"
                 return true;
             }
         }
@@ -2177,6 +2178,7 @@ fn tryAutocall(st: *State, word: []const u8) Error!bool {
     st.autocall_depth += 1;
     defer st.autocall_depth -= 1;
     process(st, text.?, &scratch) catch |e| {
+        if (e == error.OutOfMemory) return e;
         try st.diags.warn(0, "autocall file {s} failed to compile ({t})", .{ name, e });
         return st.getMacro(word) != null;
     };
@@ -2239,7 +2241,11 @@ fn handleInclude(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
 /// Returns null on any open/read error so the caller can degrade to a NOTE.
 fn readFileText(a: std.mem.Allocator, path: []const u8) ?[]const u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
-    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 31)) catch null;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 31)) catch |e| switch (e) {
+        // A file that is there is never "not found": a failed allocation ends the run.
+        error.OutOfMemory => oom.unrecoverable(),
+        else => null,
+    };
 }
 
 /// `%let name = value ;` — value is macro-expanded then blank-trimmed.
@@ -3024,7 +3030,7 @@ fn macroFn(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8), ki
     };
     for (numeric) |ni| {
         if (ni < args.items.len and args.items[ni].len > 0)
-            args.items[ni] = std.fmt.allocPrint(st.a, "{d}", .{evalInt(st, args.items[ni]) catch continue}) catch continue;
+            args.items[ni] = try std.fmt.allocPrint(st.a, "{d}", .{evalInt(st, args.items[ni]) catch continue});
     }
     const res = try computeMacroFn(st.a, kind, args.items);
     // The Q-form quotes its RESULT — mask every &/% AND comma, the same rule
@@ -3584,7 +3590,7 @@ fn handleSysget(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8
 fn envValue(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     if (name.len == 0) return null;
     if (@import("builtin").os.tag == .macos) {
-        const nz = a.dupeZ(u8, name) catch return null;
+        const nz = a.dupeZ(u8, name) catch oom.unrecoverable(); // null would read "not set"
         const v = std.c.getenv(nz) orelse return null;
         return std.mem.span(v);
     }
@@ -3599,7 +3605,7 @@ fn envValue(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     while (buf.items.len < (1 << 20)) { // environ can't exceed the kernel arg max
         const n = file.readPositional(io, &.{chunk[0..]}, buf.items.len) catch return null;
         if (n == 0) break;
-        buf.appendSlice(a, chunk[0..n]) catch return null;
+        buf.appendSlice(a, chunk[0..n]) catch oom.unrecoverable(); // null would read "not set"
     }
     return envScan(buf.items, name);
 }
@@ -3929,8 +3935,13 @@ fn sysfuncDispatch(a: std.mem.Allocator, fname: []const u8, args: []const []cons
     // soft path's render (bestNum(NaN) = "."), which the oracle prints too.
     // OutOfMemory records no .err diagnostic; leave the list untouched for it.
     const errs_before = diags.list.items.len;
+    // An id %SYSFUNC(PRXPARSE) makes is the run's, not a step's.
+    const was_run_scope = functions.setPrxRunScope(true);
+    defer _ = functions.setPrxRunScope(was_run_scope);
+    // OutOfMemory is no value: it propagates and ends the run.
     const r = functions.dispatch(&ev, fname, vals) catch |derr| {
-        if (derr != error.OutOfMemory) diags.recoverLastErr();
+        if (derr == error.OutOfMemory) return error.OutOfMemory;
+        diags.recoverLastErr();
         return ".";
     };
     // A function opensas does not have yields nothing, as an unknown function
@@ -7965,4 +7976,16 @@ test "STAT-COMMON-001: runtime identity reaches macro expansion and SYMGET" {
     try std.testing.expectEqualStrings(expected, (try functions.dispatch(&ev, "symget", &.{.{ .str = "SySvLoNg4" }})).str);
     try std.testing.expectEqualStrings("9.4", (try functions.dispatch(&ev, "symget", &.{.{ .str = "sysver" }})).str);
     try std.testing.expectEqualStrings("", try diags.render());
+}
+
+test "a failed allocation inside a %SYSFUNC call is an error, never a '.'" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diags = diag.Diagnostics.init(arena.allocator());
+    // The argument list is allocation 0; UPCASE's result is the next one.
+    var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, sysfuncDispatch(failing.allocator(), "upcase", &.{"abc"}, &diags));
+    try std.testing.expect(failing.has_induced_failure);
+    // With the memory it needs, the same call gives its value.
+    try std.testing.expectEqualStrings("ABC", try sysfuncDispatch(arena.allocator(), "upcase", &.{"abc"}, &diags));
 }
