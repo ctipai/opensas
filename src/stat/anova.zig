@@ -1208,7 +1208,7 @@ pub fn runStep(cx: proc.ProcCtx, out: *std.ArrayList(u8), tokens: []const lex.To
     // p.1139: different missing-value patterns disable interactivity.
     if (parsed.spec.by.len != 0 or quit or patterns_differ) return;
     // Keep PROC/CLASS/MODEL/FREQ/WHERE...; drop RUN and already-run MEANS.
-    retained_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    retained_arena = std.heap.ArenaAllocator.init(@import("../oom.zig").page); // D-035: a failed allocation ends the run
     const keep = retained_arena.?.allocator();
     var kept: std.ArrayList(lex.Token) = .empty;
     var i: usize = 0;

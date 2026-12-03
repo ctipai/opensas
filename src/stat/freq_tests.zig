@@ -288,7 +288,7 @@ const Hypergeometric2x2 = struct {
 
 pub const FisherEnumeration = struct { cell: Fisher, point: f64, more_likely: f64, tables: u64 };
 pub fn fisherControlled(cells: []const f64, budget: @import("freq_exact_distribution.zig").Budget) Error!?FisherEnumeration {
-    return fisherWithAllocator(std.heap.page_allocator, cells, budget);
+    return fisherWithAllocator(@import("../oom.zig").page, cells, budget); // D-035
 }
 pub fn fisherWithAllocator(a: std.mem.Allocator, cells: []const f64, budget: @import("freq_exact_distribution.zig").Budget) Error!?FisherEnumeration {
     const m = try Hypergeometric2x2.init(cells);

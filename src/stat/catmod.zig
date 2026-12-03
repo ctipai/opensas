@@ -1524,7 +1524,7 @@ pub fn runStep(cx: proc.ProcCtx, out: *Out, t: []const Token) diag.Error!void {
     var end: usize = 0;
     while (end < t.len and !at(t, end, .semicolon) and !at(t, end, .eof)) end += 1;
     if (!at(t, end, .semicolon)) return invalid(cx, t, end);
-    retained_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    retained_arena = std.heap.ArenaAllocator.init(@import("../oom.zig").page); // D-035: a failed allocation ends the run
     var st: State = .{ .proc_stmt = try keep(t[0..end]) };
     // Validate the PROC statement before any statement runs.
     var probe: Spec = .{ .ds = undefined };
