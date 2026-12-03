@@ -90,8 +90,10 @@ const signatures = [_]Sig{
     .{ .name = "kcount", .args = "C" },                .{ .name = "kverify", .args = "C" },
     .{ .name = "kcompare", .args = "C" },
     // Perl regular expressions
-    .{ .name = "prxmatch", .args = "C" },              .{ .name = "prxparse", .args = "C" },
-    .{ .name = "prxchange", .args = "CNC", .ret = 'C' }, .{ .name = "prxposn", .args = "NNC", .ret = 'C' },
+    // PRXMATCH and PRXCHANGE take a regular expression id or a pattern first:
+    // E, so `%sysfunc(prxmatch(&rx, text))` passes the id as a number.
+    .{ .name = "prxmatch", .args = "EC" },              .{ .name = "prxparse", .args = "C" },
+    .{ .name = "prxchange", .args = "ENC", .ret = 'C' }, .{ .name = "prxposn", .args = "NNC", .ret = 'C' },
     // conditional and conversion
     .{ .name = "ifc", .args = "NC", .ret = 'C' },      .{ .name = "ifn", .args = "N" },
     .{ .name = "choosec", .args = "NC", .ret = 'C' },  .{ .name = "choosen", .args = "N" },
