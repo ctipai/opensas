@@ -21,9 +21,11 @@ pub const Error = error{OutOfMemory};
 pub const Wanted = struct {
     all: bool = false,
     names: []const []const u8 = &.{},
-    /// A name holds a double quote: the macro writes it into
-    /// `start=upcase(left("<name>"))`, a syntax error, and reads nothing.
-    quote_in_name: bool = false,
+    /// A name holds an odd run of double quotes: the macro writes it into
+    /// `start=upcase(left("<name>"))`, where that ends the string early, a
+    /// syntax error, and reads nothing. An even run is a string's doubled
+    /// quote: one `"` in the name.
+    odd_quote: bool = false,
 
     fn wants(self: Wanted, memname: []const u8) bool {
         if (self.all) return true;
@@ -78,9 +80,19 @@ pub fn parseMemlist(a: std.mem.Allocator, ml: []const u8) Error!Wanted {
             if (std.ascii.eqlIgnoreCase(memname.items, "_all_")) {
                 w.all = true;
             } else {
-                if (std.mem.indexOfScalar(u8, memname.items, '"') != null) w.quote_in_name = true;
-                // start=upcase(left("&memname.")), a $32 variable
-                const left = std.mem.trimStart(u8, memname.items, " ");
+                // start=upcase(left("&memname.")), a $32 variable: inside
+                // the string literal `""` is one `"`, and a lone `"` ends it
+                var value: std.ArrayList(u8) = .empty;
+                var q: usize = 0;
+                while (q < memname.items.len) : (q += 1) {
+                    if (memname.items[q] != '"') {
+                        try value.append(a, memname.items[q]);
+                    } else if (q + 1 < memname.items.len and memname.items[q + 1] == '"') {
+                        try value.append(a, '"');
+                        q += 1;
+                    } else w.odd_quote = true;
+                }
+                const left = std.mem.trimStart(u8, value.items, " ");
                 const up = try a.alloc(u8, @min(left.len, 32));
                 for (up, 0..) |*o, k| o.* = std.ascii.toUpper(left[k]);
                 try names.append(a, std.mem.trimEnd(u8, up, " "));
@@ -869,10 +881,20 @@ test "%XPT2LOC (D-038): MEMLIST= read as %make_memwant_fmt reads it" {
     // only the space separates names; a tab is part of a name
     try t.expectEqual(@as(usize, 1), (try parseMemlist(a, "dm\tae")).names.len);
     try t.expectEqual(@as(usize, 2), (try parseMemlist(a, "dm ae")).names.len);
-    // a double quote inside a name is the macro's syntax error
-    try t.expect((try parseMemlist(a, "'a\"b'")).quote_in_name);
-    try t.expect((try parseMemlist(a, "\"a\"\"b\"")).quote_in_name);
-    try t.expect(!(try parseMemlist(a, "'it''s'")).quote_in_name);
+    // an odd run of double quotes inside a name is the macro's syntax error;
+    // an even run is a doubled quote in the string: one `"` in the name
+    try t.expect((try parseMemlist(a, "'a\"b'")).odd_quote);
+    try t.expect((try parseMemlist(a, "\"a\"\"b\"")).odd_quote);
+    try t.expect((try parseMemlist(a, "'a\"\"\"b'")).odd_quote);
+    try t.expect((try parseMemlist(a, "'a\"\"\"\"b' 'c\"'")).odd_quote);
+    try t.expect(!(try parseMemlist(a, "'it''s'")).odd_quote);
+    const wq = try parseMemlist(a, "'a\"\"b' 'c\"\"\"\"d'");
+    try t.expect(!wq.odd_quote);
+    try t.expectEqualStrings("A\"B", wq.names[0]);
+    try t.expectEqualStrings("C\"\"D", wq.names[1]);
+    // the $32 cut is on the string's value, after the doubled quote is one
+    const wc = try parseMemlist(a, "'" ++ "b" ** 30 ++ "\"\"x'");
+    try t.expectEqualStrings("B" ** 30 ++ "\"X", wc.names[0]);
 }
 
 test "%XPT2LOC (D-038): a header is matched on its 48 bytes" {
@@ -970,4 +992,47 @@ test "%XPT2LOC (D-038): LABELV8/LABELV9 texts as the macro's variables hold them
     const d2 = try one(a, try asV8(a, v5, s2.items));
     try t.expectEqualStrings("M" ** 256, d2.columns.items[0].label.?);
     try t.expect(d2.columns.items[0].format == null);
+}
+
+test "%XPT2LOC (D-038): the LABELV cuts at their edges: buffer 512, name 32, informat 50" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = Dataset.init(a, "edge");
+    _ = try d.addColumn("x", .num);
+    try d.appendRow(&.{.{ .num = 1 }});
+    const v5 = try xport.write(a, &d);
+    // one LABELV9 entry: name x, a label of `ll` bytes, then `fmt`, `inf`
+    const entry = struct {
+        fn make(al: std.mem.Allocator, name: []const u8, ll: usize, fmt: []const u8, inf: []const u8) ![]const u8 {
+            var sec: std.ArrayList(u8) = .empty;
+            try sec.appendSlice(al, "HEADER RECORD*******LABELV9 HEADER RECORD!!!!!!!1" ++ " " ** 31);
+            for ([_]usize{ 1, name.len, ll, fmt.len, inf.len }) |v| try sec.appendSlice(al, &.{ @intCast(v >> 8), @truncate(v) });
+            try sec.appendSlice(al, name);
+            for (0..ll) |_| try sec.append(al, 'L');
+            try sec.appendSlice(al, fmt);
+            try sec.appendSlice(al, inf);
+            while (sec.items.len % 80 != 0) try sec.append(al, ' ');
+            return sec.items;
+        }
+    };
+    // a format that ends at byte 512 is whole; one that ends at 513 loses its last byte
+    const at512 = try one(a, try asV8(a, v5, try entry.make(a, "x", 505, "DATE9.", "")));
+    try t.expectEqualStrings("DATE9.", at512.columns.items[0].format.?);
+    const at513 = try one(a, try asV8(a, v5, try entry.make(a, "x", 506, "DATE9.", "")));
+    try t.expectEqualStrings("DATE9", at513.columns.items[0].format.?);
+    // an informat of 50 is kept whole, one of 51 is cut to 50
+    const inf50 = try one(a, try asV8(a, v5, try entry.make(a, "x", 1, "", "I" ** 50)));
+    try t.expectEqualStrings("I" ** 50, inf50.columns.items[0].informat.?);
+    const inf51 = try one(a, try asV8(a, v5, try entry.make(a, "x", 1, "", "J" ** 51)));
+    try t.expectEqualStrings("J" ** 50, inf51.columns.items[0].informat.?);
+    // a variable named with 32 characters: an entry name of 33 is cut to 32
+    // and matches it; one of 31 does not
+    const long = "v" ** 32;
+    const w33 = try asV8(a, v5, try entry.make(a, long ++ "z", 3, "", ""));
+    @memcpy(w33[namestr(w33, 0) + 88 ..][0..32], long);
+    try t.expectEqualStrings("LLL", (try one(a, w33)).columns.items[0].label.?);
+    const w31 = try asV8(a, v5, try entry.make(a, "v" ** 31, 3, "", ""));
+    @memcpy(w31[namestr(w31, 0) + 88 ..][0..32], long);
+    try t.expect((try one(a, w31)).columns.items[0].label == null);
 }

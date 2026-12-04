@@ -315,9 +315,18 @@ const State = struct {
     /// single quote does NOT mask `&` in the macro language, only in SAS
     /// statements.
     sq_masks_triggers: bool = true,
-    /// How many macro statements' text (`%let`, `%put`, a `%if` condition,
-    /// ...) is being resolved: resolveText's callers. %XPT2LOC there is a gap.
+    /// How many macro statements' values (`%let`, `%put`, a `%if` condition,
+    /// `%do` bounds, a function's or a macro's argument, ...) are being
+    /// resolved: resolveText's callers. %XPT2LOC there is a gap (D-038). A
+    /// quoting function's or %UNQUOTE's re-scan (rescanText) does not raise it:
+    /// its text goes on where the call stands.
     stmt_text_depth: usize = 0,
+    /// Whether the text a quoting function or %UNQUOTE is re-scanning stands
+    /// where a statement starts (rescanText sets it from the enclosing output).
+    rescan_at_start: bool = true,
+    /// A refused %XPT2LOC ended the run (D-038): like `aborting`, and the
+    /// statement the call stood in, with the rest of its step, is not run.
+    xpt2loc_halt: bool = false,
     /// A Session is a real user-facing run; the free `expand` is the CLI setup
     /// pass (junk diags) or a unit test. %PUT writes a plain log line straight
     /// to stderr only in a real run (GAP-macroputnote); everywhere else it
@@ -755,6 +764,7 @@ pub const Session = struct {
         var out: std.ArrayList(u8) = .empty;
         self.st.plain_put = true; // a Session is a real run (GAP-macroputnote)
         try process(&self.st, src, &out);
+        if (self.st.xpt2loc_halt) return ""; // the unfinished step does not run
         return unmaskTriggers(self.st.a, out.items);
     }
 };
@@ -820,11 +830,13 @@ pub fn expandForExecute(text: []const u8) Error!?[]const u8 {
     defer {
         st.exec_ctx = saved_ctx;
         st.exec_fn = saved_fn;
-        st.returning = saved_returning;
+        // a refused %XPT2LOC ends the run from here too (D-038)
+        st.returning = saved_returning or st.xpt2loc_halt;
         st.goto_target = saved_goto;
     }
     var out: std.ArrayList(u8) = .empty;
     try process(st, text, &out);
+    if (st.xpt2loc_halt) return "";
     return try unmaskTriggers(st.a, out.items);
 }
 
@@ -1489,6 +1501,13 @@ fn traceGenerated(st: *State, out: *std.ArrayList(u8)) Error!void {
 /// deferred the step past expansion-time %sysfunc(exist()) checks and silently
 /// broke real EPOCH-derivation macros (BUG-dv1trace / BUG-ae2register).
 fn stmtBoundary(emitted: []const u8) bool {
+    return stmtTail(emitted) != .mid;
+}
+
+/// Where emitted text ends: at its `start` (only blanks and comments), after a
+/// `;`, or in the `mid`dle of a statement.
+const StmtTail = enum { start, semi, mid };
+fn stmtTail(emitted: []const u8) StmtTail {
     var k = emitted.len;
     while (k > 0) {
         switch (emitted[k - 1]) {
@@ -1498,15 +1517,15 @@ fn stmtBoundary(emitted: []const u8) bool {
                     // Walk back over a `/* … */` block. ponytail: lastIndexOf can
                     // land on a `/*` inside a string literal — a miss here only
                     // defers the flush (old behavior), never corrupts.
-                    const open = std.mem.lastIndexOf(u8, emitted[0 .. k - 2], "/*") orelse return false;
+                    const open = std.mem.lastIndexOf(u8, emitted[0 .. k - 2], "/*") orelse return .mid;
                     k = open;
-                } else return false;
+                } else return .mid;
             },
-            ';' => return true,
-            else => return false,
+            ';' => return .semi,
+            else => return .mid,
         }
     }
-    return true; // start of the buffer
+    return .start;
 }
 
 /// `src[i..]` begins with keyword `word` (case-insensitive) not followed by a
@@ -2464,6 +2483,7 @@ fn handlePut(st: *State, src: []const u8, from: usize) Error!usize {
         st.stop_pending = false;
         st.returning = true;
     };
+    if (st.xpt2loc_halt) return if (k < src.len) k + 1 else k; // the run ended (D-038)
     // GAP-sysfuncmore: SAS writes the line all the same, after the ERROR,
     // with the failed call resolved to its error value
     // (`%put A=[%eval(3.5)];` logs the ERROR then `A=[]`). So the line joins
@@ -3014,7 +3034,12 @@ fn handleXpt2loc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
                     return end;
                 };
                 const key = std.mem.trim(u8, piece[0..eq], " \t\r\n");
-                const val = std.mem.trim(u8, try resolveText(st, piece[eq + 1 ..]), " \t\r\n");
+                const resolved = std.mem.trim(u8, try resolveText(st, piece[eq + 1 ..]), " \t\r\n");
+                if (st.xpt2loc_halt) return end; // the run ended (D-038)
+                // The macro reads its values with the quoting gone: in its
+                // %make_memwant_fmt, %qsubstr gives a quoted blank that %trim
+                // trims, so a %STR blank in MEMLIST= is a blank (D-038).
+                const val = std.mem.trim(u8, try unmaskTriggers(st.a, resolved), " \t\r\n");
                 // a keyword given twice is an error; no SAS page found shows
                 // its message, so this is the smallest one (D-038)
                 const k: usize = if (eqi(key, "libref")) 0 else if (eqi(key, "memlist")) 1 else if (eqi(key, "filespec")) 2 else 3;
@@ -3046,25 +3071,24 @@ fn handleXpt2loc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
         }
         return end;
     };
-    if (st.exec_fn == null) {
-        // CALL EXECUTE queues generated text; this call generates none.
-        if (st.plain_put) {
-            diag.markGap();
-            try st.diags.macroErr(0, "%XPT2LOC through CALL EXECUTE is not supported", .{});
-        }
-        return end; // the setup pass
-    }
-    if (!stmtBoundary(out.items)) {
+    // SAS's macro generates whole DATA steps, so the call runs only where a
+    // statement starts in open code or in a macro's text, a quoting function's
+    // or %UNQUOTE's re-scan included. Elsewhere — inside a statement, inside a
+    // macro statement's value (stmt_text_depth), or queued by CALL EXECUTE,
+    // whose generated text this call does not make — it is a gap (D-038), and
+    // the run ends there as at %ABORT: nothing after it is expanded or run.
+    const at_start = switch (stmtTail(out.items)) {
+        .start => st.rescan_at_start,
+        .semi => true,
+        .mid => false,
+    };
+    if (st.exec_fn == null and !st.plain_put) return end; // the CLI setup pass
+    if (st.exec_fn == null or !at_start or st.stmt_text_depth > 0) {
         diag.markGap();
-        try st.diags.macroErr(0, "%XPT2LOC inside a statement is not supported", .{});
-        return end;
-    }
-    // Inside a macro statement (`%let x=%xpt2loc(...)`, `%put`, a `%if`
-    // condition) SAS would put the macro's generated DATA steps into that
-    // statement's text; this call generates none, so it is a gap (D-038).
-    if (st.stmt_text_depth > 0) {
-        diag.markGap();
-        try st.diags.macroErr(0, "%XPT2LOC inside a macro statement is not supported", .{});
+        try st.diags.macroErr(0, "%XPT2LOC is supported only where a statement starts, in open code or in a macro's text", .{});
+        st.returning = true;
+        st.aborting = true;
+        st.xpt2loc_halt = true;
         return end;
     }
     // Run the text before the call first, as at a step boundary.
@@ -3084,6 +3108,7 @@ fn handleSysrc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8)
         return from;
     };
     const name = std.mem.trim(u8, try resolveText(st, pa.text), " \t\r\n");
+    if (st.xpt2loc_halt) return pa.end; // the run ended (D-038)
     if (eqi(name, "_sok")) {
         try out.appendSlice(st.a, "0");
     } else if (eqi(name, "_dsenom")) {
@@ -3295,6 +3320,7 @@ fn handleSyscall(st: *State, src: []const u8, from: usize) Error!usize {
         const nm = std.mem.trim(u8, try resolveText(st, a), " \t");
         if (nm.len > 0) try names.append(st.a, nm);
     }
+    if (st.xpt2loc_halt) return pa.end; // the run ended (D-038)
     if (eqi(routine, "sortn")) {
         try syscallSort(st, names.items, false);
     } else if (eqi(routine, "sortc")) {
@@ -3440,6 +3466,7 @@ fn handleGoto(st: *State, src: []const u8, from: usize) Error!usize {
         return after;
     }
     const label = std.mem.trim(u8, try resolveText(st, operand), " \t\r\n");
+    if (st.xpt2loc_halt) return after; // the run ended (D-038)
     if (label.len == 0) {
         try st.diags.macroErr(0, "The %GOTO statement has no target. The statement will be ignored", .{});
         return after;
@@ -3526,7 +3553,7 @@ fn handleMask(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8),
     }
     const folded = try foldPctEscapes(st.a, pa.text);
     const text = switch (mode) {
-        .resolve, .resolve_mask => try resolveText(st, folded),
+        .resolve, .resolve_mask => try rescanText(st, folded, out),
         .mask_only => folded,
     };
     try out.appendSlice(st.a, switch (mode) {
@@ -3582,6 +3609,7 @@ fn handleSuperq(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8
         return pa.end;
     }
     var name = std.mem.trim(u8, try resolveText(st, pa.text), " \t");
+    if (st.xpt2loc_halt) return pa.end; // the run ended (D-038)
     if (name.len > 0 and name[0] == '&') name = name[1..]; // tolerate %superq(&x)
     if (st.getVar(name)) |val| {
         // MASK every real &/% (and comma) in the RAW value with the same sentinels
@@ -3606,6 +3634,7 @@ const SymScope = enum { exist, global, local };
 fn handleSymExist(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8), mode: SymScope) Error!usize {
     const pa = parenArg(src, from) orelse return from;
     var name = std.mem.trim(u8, try resolveText(st, pa.text), " \t");
+    if (st.xpt2loc_halt) return pa.end; // the run ended (D-038)
     if (name.len > 0 and name[0] == '&') name = name[1..];
     const loc = st.findLocal(name);
     const yes = switch (mode) {
@@ -3674,8 +3703,8 @@ fn handleSysmacexist(st: *State, src: []const u8, from: usize, out: *std.ArrayLi
 /// the result once more.
 fn handleUnquote(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8)) Error!usize {
     const pa = parenArg(src, from) orelse return from;
-    const once = try resolveText(st, pa.text);
-    try out.appendSlice(st.a, try resolveText(st, try unmaskTriggers(st.a, once)));
+    const once = try rescanText(st, pa.text, out);
+    try out.appendSlice(st.a, try rescanText(st, try unmaskTriggers(st.a, once), out));
     return pa.end;
 }
 
@@ -3690,6 +3719,7 @@ fn handleSysget(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8
         return pa.end;
     }
     const name = std.mem.trim(u8, try resolveText(st, pa.text), " \t\r\n");
+    if (st.xpt2loc_halt) return pa.end; // the run ended (D-038)
     if (try envValue(st.a, name)) |val| {
         try out.appendSlice(st.a, val);
     } else {
@@ -3744,6 +3774,7 @@ fn envScan(buf: []const u8, name: []const u8) ?[]const u8 {
 fn handleSysfunc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8), quote: bool) Error!usize {
     const pa = parenArg(src, from) orelse return from;
     const inner = try resolveText(st, pa.text); // nested %sysfunc already resolved
+    if (st.xpt2loc_halt) return pa.end; // the run ended (D-038)
     const lp = std.mem.indexOfScalar(u8, inner, '(') orelse {
         try st.diags.note(0, "%sysfunc without a function call", .{});
         return pa.end;
@@ -4094,6 +4125,7 @@ fn handleSysevalf(st: *State, src: []const u8, from: usize, out: *std.ArrayList(
         }
     }
     const resolved = try resolveText(st, expr_text);
+    if (st.xpt2loc_halt) return pa.end; // the run ended (D-038)
     // NOTE-sysevalfempty: a null or all-blank expression is an ERROR, never a
     // silent 0 — printed p.354 quotes the message VERBATIM (used verbatim):
     //     ERROR: %SYSEVALF function has no expression to evaluate.
@@ -5093,7 +5125,14 @@ fn ipow(b: i64, e_in: i64) i64 {
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
+/// Resolve a macro statement's value (see stmt_text_depth).
 fn resolveText(st: *State, text: []const u8) Error![]const u8 {
+    st.stmt_text_depth += 1;
+    defer st.stmt_text_depth -= 1;
+    return scanText(st, text);
+}
+
+fn scanText(st: *State, text: []const u8) Error![]const u8 {
     // Pop a pooled scratch instead of orphaning a fresh arena ArrayList per
     // call (PERF-resolvetextscratch). process() below can re-enter resolveText
     // (nested %sysfunc/macro-fn arg resolution), so each frame needs its OWN
@@ -5111,10 +5150,23 @@ fn resolveText(st: *State, text: []const u8) Error![]const u8 {
     const saved_mask = st.sq_masks_triggers;
     st.sq_masks_triggers = false;
     defer st.sq_masks_triggers = saved_mask;
-    st.stmt_text_depth += 1;
-    defer st.stmt_text_depth -= 1;
     try process(st, text, &tmp);
     return st.a.dupe(u8, tmp.items);
+}
+
+/// The re-scan of `%str`/`%quote`/`%bquote`/`%nrbquote`/`%nrquote` and
+/// `%unquote`: resolveText without raising stmt_text_depth, as the result goes
+/// on in the enclosing text `out`. It records whether `out` stands where a
+/// statement starts, for %XPT2LOC (D-038).
+fn rescanText(st: *State, text: []const u8, out: *const std.ArrayList(u8)) Error![]const u8 {
+    const saved_start = st.rescan_at_start;
+    st.rescan_at_start = switch (stmtTail(out.items)) {
+        .start => saved_start,
+        .semi => true,
+        .mid => false,
+    };
+    defer st.rescan_at_start = saved_start;
+    return scanText(st, text);
 }
 
 fn matchKeyword(src: []const u8, i: usize, word: []const u8) bool {

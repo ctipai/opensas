@@ -670,16 +670,24 @@ header or function comment), with its guard and its check.
          xpt2loc.zig models the macro's walk of the file, 80 bytes at a time,
          and builds the data sets its generated DATA steps build:
          - MEMLIST= is read character by character as %make_memwant_fmt reads
-           it: quotes, a doubled quote, a closing N after a quote, a space
-           outside quotes ending a name (only the space: `%trim`; a tab, CR or
-           LF is part of a name), each name upper-cased and cut to 32
+           it: quotes, a doubled quote, a closing N after a quote, a blank
+           outside quotes ending a name, each name upper-cased and cut to 32
            characters (the format's `start $32`), _ALL_ every member. A member
-           named N is a name, not the end of a literal. An empty MEMLIST=
-           reads no member and says nothing: the CNTLIN step's implicit OUTPUT
-           writes one row, start=' ', and OTHER='N' leaves every other name
-           out. A name holding a double quote is an ERROR: the macro writes it
-           into `start=upcase(left("&memname."))`, a syntax error, and reads
-           nothing.
+           named N is a name, not the end of a literal. A %STR-quoted blank is
+           a blank: the macro takes each character with %QSUBSTR, whose quoted
+           blank its %TRIM trims. Which characters are blanks: SAS's page for
+           %TRIM ("%TRIM and %QTRIM Autocall Macro", SAS 9.3 Macro Language:
+           Reference: "Trim trailing blanks.") does not say, and %TRIM's
+           source is not among the attachments; opensas takes only the space
+           as a blank (an assumption, named), so a tab, CR or LF is part of a
+           name. An empty MEMLIST= reads no member and says nothing: the
+           CNTLIN step's implicit OUTPUT writes one row, start=' ', and
+           OTHER='N' leaves every other name out. The macro writes each name
+           into `start=upcase(left("&memname."))`: an even run of double
+           quotes in a name is the string's doubled quote, one `"` in the
+           name (`'a""b'` is the name A"B, no member, no error); an odd run
+           ends the string early, a syntax error, and opensas gives an ERROR
+           and reads nothing.
          - A header is its 48-byte prefix (`buffer=:'HEADER RECORD*******
            MEMBER  HEADER RECORD!!!!!!!'`), tested in the macro's order.
          - The member name is 8 bytes in version 5 and 32 in version 8; the
@@ -697,8 +705,10 @@ header or function comment), with its guard and its check.
            written. The entry is read into `buffer`, a $512 variable, so its
            bytes past 512 are lost; the name is kept to 32 bytes ($32), the
            label to 256 ($256), a format and an informat to 50 ($50).
-         - A NAMESTR type other than 1 or 2 is an ERROR: the macro writes
-           `length X 8;` and `input X $ASCIIw.`, which its step refuses.
+         - A NAMESTR type other than 1 or 2: the macro writes the NAMESTR's
+           own length (`put 'length ' nliteral +1 c l ';'`, with no `$`) and
+           `input X $ASCIIw.`; no page shows what SAS's step then does.
+           opensas gives an ERROR (below), the smallest behaviour, named.
          - The count: `substr(buffer,49,15)`, 15 characters; fifteen zeros
            are no count, anything else is read with `15.` and is exact, in a
            version 5 OBS header too. Without one, `fobslobs`:
@@ -719,8 +729,8 @@ header or function comment), with its guard and its check.
          - A count of 0 or less, or with a fraction: stated (as %LOC2XPT
            writes 0, `put(nobs,15.)`, for a member with no observation) or
            computed by fobslobs (a version 5 member with no record before the
-           next member, or one whose every record in its last 80-byte block
-           is all blanks). `_n_=nobs` is never true and the source's step
+           next member, or one all of whose records lie in its last 80-byte
+           block and are all blanks). `_n_=nobs` is never true and the source's step
            reads to the end of the file, decoding a later member's headers and
            records as observations. opensas reads to the end of the member's
            own records. Reason: the source's result there is another member's
@@ -767,12 +777,28 @@ header or function comment), with its guard and its check.
            V6COMP and SINGMEM. Reason: opensas reads the file itself and
            generates no code.
          - The call runs where it is expanded, after the text before it has
-           run, and leaves no text: SAS's macro generates DATA steps there. A
-           call inside a statement, one inside a macro statement (`%let
-           x=%xpt2loc(...)`, `%put`, a `%if` condition, where SAS would put
-           the generated steps into the statement's text) and one through
-           CALL EXECUTE are gaps (rc 2) and make nothing. The setup pass runs
-           nothing.
+           run, and leaves no text: SAS's macro generates DATA steps there. It
+           runs where a statement starts in open code or in a macro's text,
+           and the re-scan of %STR, %QUOTE, %BQUOTE, %NRBQUOTE, %NRQUOTE and
+           %UNQUOTE is part of that text (`%unquote(&a)` in a macro body with
+           a=%nrstr(%xpt2loc(...)), `%str(%xpt2loc(...))` in open code). It
+           is a gap (rc 2), where SAS would put the generated steps into other
+           text: inside a statement (a DATA or PROC step statement, a
+           %STR or %UNQUOTE there included), inside a macro statement's value
+           (a %LET value, %PUT text, a %IF condition, %DO bounds, a %DO
+           %WHILE or %UNTIL condition, %GLOBAL or %LOCAL names, a %GOTO label,
+           %SYSCALL, %SYMDEL and the other macro statements), inside a
+           function's argument (%SYSFUNC, %QSYSFUNC, %EVAL, %SYSEVALF, %SYSGET,
+           %SUPERQ, %SYMEXIST, %SYMGLOBL, %SYMLOCAL, %SYSMACEXIST, %SYSRC and
+           every other macro function, a quoting function inside one of these
+           included), a macro's keyword or positional parameter value, another
+           %XPT2LOC's argument, and text CALL EXECUTE queues. Each is one
+           ERROR, "%XPT2LOC is supported only where a statement starts, in
+           open code or in a macro's text", and the run ends there as at
+           %ABORT in a macro: nothing after the call is expanded or run, the
+           unfinished step the call stands in does not run, and no data set is
+           made (a DATA step that queued the call through CALL EXECUTE runs to
+           its end first). The setup pass runs nothing.
          - Messages: a positional parameter is "More positional parameters
            found than defined." (the macro processor's message as SAS logs
            show it). The others are the smallest messages that name the
@@ -782,8 +808,8 @@ header or function comment), with its guard and its check.
            is not assigned.", an undeclared parameter "The keyword parameter
            <NAME> was not defined with the macro.", a keyword given twice
            "The keyword parameter <NAME> was given a value twice.", a
-           MEMLIST= name with a double quote "%XPT2LOC: a MEMLIST= name holds
-           a double quote", no
+           MEMLIST= name with an odd run of double quotes "%XPT2LOC: a MEMLIST= name holds
+           an unpaired double quote", no
            FILESPEC= "%XPT2LOC: FILESPEC= is required". Each is rc 1.
          - A file with no transport header creates nothing and says nothing,
            as the macro's walk finds no header.
@@ -791,7 +817,8 @@ header or function comment), with its guard and its check.
            and %XPT2LOC: no SAS page found shows that log.
          %LOC2XPT is not added: the fork writes version 5 only.
   Check: tests/corpus/xport_v8_engine_rejects.sas, xpt2loc_members.sas,
-         xpt2loc_count.sas, xpt2loc_errors.sas, xpt2loc_gaps.sas,
+         xpt2loc_count.sas, xpt2loc_errors.sas, xpt2loc_rescan.sas, the
+         twenty-nine xpt2loc_gap_*.sas (one per refused place),
          xport_v8_read.sas, xport_v8_longmember.sas,
          xport_v8_text_only_blank_records.sas,
          xport_v8_text_count_blank_records.sas, exist_xport_member.sas; the

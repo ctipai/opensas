@@ -18,6 +18,9 @@ Variables      2
 id=a01 x=1.5
 id=a02 x=.
 empty memlist: alpha=0 beta=0
+masked blank: alpha=1 beta=1
+masked blanks around: alpha=1 beta=0
+doubled quote: alpha=0 beta=1
 before: keep.alpha=0 keep.beta=0
 into keep: work.alpha=0 work.beta=0
 id=a01 name= 

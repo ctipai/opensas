@@ -1190,8 +1190,8 @@ fn runXpt2loc(ctx_ptr: *anyopaque, args: sas.macro.Xpt2locArgs) std.mem.Allocato
     // is read; a name with a double quote is a syntax error in the step
     // that builds the $MEMWANT format (D-038)
     const wanted = try sas.xpt2loc.parseMemlist(a, args.memlist);
-    if (wanted.quote_in_name) {
-        userErr(ctx.diags, "%XPT2LOC: a MEMLIST= name holds a double quote", .{});
+    if (wanted.odd_quote) {
+        userErr(ctx.diags, "%XPT2LOC: a MEMLIST= name holds an unpaired double quote", .{});
         return;
     }
     const work = eqi(args.libref, "work");
