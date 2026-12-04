@@ -204,10 +204,10 @@ fn failGap(diags: *diag.Diagnostics, line: usize, comptime fmt: []const u8, args
     return diags.fail(error.ParseError, line, fmt, args);
 }
 
-/// The documented INFILE record forms: the UNIX host's D, F, N, P, S370V,
-/// S370VB, S370VBS and V, and the forms FILENAME's list already held (FB, VB,
-/// VS, VBS, U). INFILE reads F (with LRECL=) and V; the rest are gaps (D-037).
-const doc_recfm = [_][]const u8{ "d", "f", "n", "p", "s370v", "s370vb", "s370vbs", "v", "fb", "vb", "vs", "vbs", "u" };
+/// The INFILE record forms "INFILE Statement: UNIX" lists: D, F, N, P, S370V,
+/// S370VB, S370VBS and V. INFILE reads F (with LRECL=) and V; the rest are
+/// gaps (D-037). Any other value is refused as before D-037.
+const doc_recfm = [_][]const u8{ "d", "f", "n", "p", "s370v", "s370vb", "s370vbs", "v" };
 
 fn isDocRecfm(v: []const u8) bool {
     for (doc_recfm) |x| if (std.ascii.eqlIgnoreCase(v, x)) return true;
@@ -739,8 +739,9 @@ pub const Parser = struct {
                 }
             } else if (self.atKw("recfm")) {
                 // RECFM=F reads fixed-length records (D-037); RECFM=V is the
-                // reader's own form. The other documented forms (N, P, D, U,
-                // VB, VS, VBS) are not implemented: gap rc 2 (D-009).
+                // reader's own form. The other forms the UNIX page lists are
+                // not implemented: gap rc 2 (D-009). Any other value keeps the
+                // refusal every RECFM= had before D-037.
                 const kw = self.p.advance();
                 _ = self.p.eat(.eq);
                 const v = try self.p.expect(.name, "a record format after RECFM=");
@@ -751,7 +752,7 @@ pub const Parser = struct {
                 } else if (isDocRecfm(v.text)) {
                     return failGap(self.p.diags, kw.line, "INFILE RECFM={s} is not supported", .{v.text});
                 } else {
-                    return self.p.diags.fail(error.ParseError, kw.line, "Invalid value for the RECFM= INFILE option.", .{});
+                    return self.p.diags.fail(error.ParseError, kw.line, "INFILE option {s} is not supported", .{kw.text});
                 }
             } else if (self.atKw("flowover")) {
                 _ = self.p.advance();
@@ -849,6 +850,7 @@ pub const Parser = struct {
                 return failGap(self.p.diags, line, "INFILE RECFM=F without LRECL= is not supported", .{});
             const n = inf.lrecl orelse
                 return self.p.diags.fail(error.ParseError, tok.line, "INFILE LRECL={s} is not a record length", .{tok.text});
+            // the documented range: 1 to 1,073,741,823 on UNIX
             if (n == 0 or n > 1073741823)
                 return self.p.diags.fail(error.ParseError, line, "INFILE LRECL= must be between 1 and 1073741823", .{});
         }
@@ -4063,7 +4065,7 @@ test "infile: RECFM=F with LRECL= parses; other forms are gaps, junk is a user e
         try gaps.append(a, try std.fmt.allocPrint(a, "infile \"f\" lrecl=5 recfm={s};", .{form}));
     }
     try gaps.appendSlice(a, &.{ "infile \"f\" recfm=f;", "infile datalines recfm=f lrecl=5;" });
-    try testing.expectEqual(@as(usize, 13), doc_recfm.len);
+    try testing.expectEqual(@as(usize, 8), doc_recfm.len);
     for (gaps.items) |src| {
         diag.resetGap();
         var d = diag.Diagnostics.init(a);
@@ -4072,7 +4074,7 @@ test "infile: RECFM=F with LRECL= parses; other forms are gaps, junk is a user e
     }
     // without RECFM=F, LRECL= is ignored whatever its value, as before
     _ = try prog(a, &diags, "infile \"f\" lrecl=80.5;\ninfile \"f\" lrecl=1e3;\ninfile \"f\" lrecl=123456789012345678901;");
-    const user_errors = [_][]const u8{ "infile \"f\" recfm=q;", "infile \"f\" recfm=f lrecl=0;", "infile \"f\" recfm=f lrecl=abc;", "infile \"f\" recfm=f lrecl=80.5;", "infile \"f\" recfm=f lrecl=123456789012345678901;" };
+    const user_errors = [_][]const u8{ "infile \"f\" recfm=q;", "infile \"f\" recfm=fb lrecl=5;", "infile \"f\" recfm=u;", "infile \"f\" recfm=f lrecl=0;", "infile \"f\" recfm=f lrecl=abc;", "infile \"f\" recfm=f lrecl=80.5;", "infile \"f\" recfm=f lrecl=123456789012345678901;" };
     for (user_errors) |src| {
         diag.resetGap();
         var d = diag.Diagnostics.init(a);

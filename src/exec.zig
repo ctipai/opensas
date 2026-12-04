@@ -4007,7 +4007,8 @@ pub const Executor = struct {
                 if (inf.recfm_f) {
                     // RECFM=F LRECL=n (D-037): records of exactly n bytes,
                     // taken as they are: a CR or LF is a byte of the record.
-                    // A file whose length is no multiple of n stops the step.
+                    // A short last record is not implemented: gap rc 2
+                    // (D-037; SAS's handling of it is not established).
                     const n = inf.lrecl.?;
                     while (true) {
                         // Nothing left: stop before allocating a record, so an
@@ -4026,7 +4027,7 @@ pub const Executor = struct {
                         };
                         if (got == 0) break;
                         if (got < n)
-                            return self.diags.fail(error.ExecError, 0, "INFILE {s}: the last record has {d} bytes, not LRECL={d}: the file is not RECFM=F", .{ inf.path, got, n });
+                            return failGap(self.diags, "INFILE {s}: a last record of {d} bytes, shorter than LRECL={d}, is not supported with RECFM=F", .{ inf.path, got, n });
                         try list.append(self.arena, buf);
                     }
                 }
@@ -13225,7 +13226,7 @@ test "INFILE reads a record of any length whole: just under, at and past the 256
     try t.expectEqualStrings(want.items[8][0..8], out.row(0)[out.indexOf("head").?].str);
 }
 
-test "INFILE RECFM=F LRECL=n: records of n bytes as they are, line ends included; a short last record stops the step (D-037)" {
+test "INFILE RECFM=F LRECL=n: records of n bytes as they are, line ends included; a short last record is a gap (D-037)" {
     var f = fixture();
     defer f.deinit();
     f.prime();
@@ -13255,9 +13256,12 @@ test "INFILE RECFM=F LRECL=n: records of n bytes as they are, line ends included
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = empty, .data = "" });
     try t.expectEqual(@as(usize, 0), (try x.readInfileLines(.{ .path = empty, .recfm_f = true, .lrecl = std.math.maxInt(usize) >> 1 })).len);
     try t.expect(!f.diags.hasErrors());
-    // 18 bytes are not records of 4: the step stops, no short record
+    // 18 bytes in records of 4 end with a short one: a gap (rc 2), no record
+    diag.resetGap();
     try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 4 }));
     try t.expect(f.diags.hasErrors());
+    try t.expect(diag.gapHit());
+    diag.resetGap();
 }
 
 test "MERGE with a BY variable absent from one source fails loud, emits nothing (BUG-mergebymissing)" {

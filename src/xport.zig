@@ -52,13 +52,9 @@ const Var = struct {
 /// ponytail: NotXport doubles as the writer's loud-refusal tag (a specific
 /// ERROR is reported first) — main's write path switches on exactly these two.
 pub const Error = error{ NotXport, OutOfMemory };
-/// `read` also refuses a member whose observation section is no whole number
-/// of 80-byte records: bytes outside the format (a trailing line end, say)
-/// would otherwise decode as rows or be dropped by chance (D-037).
-pub const ReadError = Error || error{BadLength};
 
 /// Parse an XPORT v5 or v8 file into a Dataset named `name` (its first member).
-pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) ReadError!*Dataset {
+pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Dataset {
     if (bytes.len < 640) return error.NotXport;
     // The LIBRARY header names the version: `LIBRARY ` (v5) or `LIBV8   ` (v8,
     // also what SAS 9 writes with the %LOC2XPT/XPORT V8 engine). Every later
@@ -195,11 +191,6 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) ReadError
             break;
         }
     }
-    // D-037: every record of the format is 80 bytes, so the observation
-    // section is a whole number of them. A section of another length holds
-    // bytes outside the format (a line end added in transfer, a cut): for any
-    // member kind that is an ERROR, never a row count read from those bytes.
-    if ((obs_end - p) % 80 != 0) return error.BadLength;
     // Observations to the member boundary. A stated v8 count reads exactly
     // that many. Without one, a member with a numeric column stops at its
     // first all-blank record (an all-zero numeric is all-zero bytes, so it
@@ -209,10 +200,20 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) ReadError
     const text_only = for (vars) |v| {
         if (!v.is_char) break false;
     } else true;
+    // D-037: a text-only member with no count is read over its whole 80-byte
+    // records. Bytes after them that are blanks or line ends (a LF or CR LF a
+    // text-mode transfer adds) are left out, as the reader before D-037 left
+    // them out of these members; any other bytes there are a cut record,
+    // NotXport, as before. A member with a numeric column is read as before.
+    var sect_end = obs_end;
+    if (text_only and nobs == null) {
+        sect_end = p + (obs_end - p) / 80 * 80;
+        for (bytes[sect_end..obs_end]) |c| if (c != ' ' and c != '\r' and c != '\n') return error.NotXport;
+    }
     var o = p;
     var broke_blank = false;
     var nread: usize = 0;
-    while (o + obs_len <= obs_end) : (o += obs_len) {
+    while (o + obs_len <= sect_end) : (o += obs_len) {
         if (nobs) |n| if (nread == n) break;
         const rec = bytes[o .. o + obs_len];
         if (nobs == null and !text_only and allBlank(rec)) {
@@ -250,9 +251,9 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) ReadError
     // TS-140 is silent on truncation. The all-blank break stays unchecked:
     // an all-zero-numeric observation is all-zero bytes, genuinely ambiguous
     // with padding in v5 (ponytail ceiling, pre-existing).
-    if (!broke_blank and o < obs_end and !allBlank(bytes[o..obs_end]))
+    if (!broke_blank and o < sect_end and !allBlank(bytes[o..sect_end]))
         return error.NotXport;
-    if (text_only) dropPadding(ds, bytes[p..obs_end], obs_len);
+    if (text_only) dropPadding(ds, bytes[p..sect_end], obs_len);
     return ds;
 }
 
@@ -827,17 +828,13 @@ test "XPORT read: a truncated file's partial trailing record is LOUD, never part
     // cut 5 bytes INTO the 100th observation (its IBM-float bytes are
     // non-blank): the whole READ fails — the surviving 99 rows are never
     // silently returned as if complete (the audit's repro: 100 rows cut to
-    // 2/3 → 45 rows, exit 0). D-037: the section is no whole number of
-    // 80-byte records, so the length check refuses it first.
-    try t.expectError(error.BadLength, read(a, bytes[0 .. obs_start + 99 * 16 + 5], "big"));
-    // D-037: a cut on a record boundary that is no 80-byte boundary is
-    // refused too (it read 99 rows at exit 0 before)
-    try t.expectError(error.BadLength, read(a, bytes[0 .. obs_start + 99 * 16], "big"));
+    // 2/3 → 45 rows, exit 0).
+    try t.expectError(error.NotXport, read(a, bytes[0 .. obs_start + 99 * 16 + 5], "big"));
 
-    // a cut on a record boundary that is also an 80-byte boundary is
-    // format-undetectable (v5 has no observation count): the known ceiling
-    const back = try read(a, bytes[0 .. obs_start + 95 * 16], "big");
-    try t.expectEqual(@as(usize, 95), back.rows.items.len);
+    // a cut exactly on a record boundary is format-undetectable (v5 has no
+    // observation count) — pinned as the known ceiling, not a feature
+    const back = try read(a, bytes[0 .. obs_start + 99 * 16], "big");
+    try t.expectEqual(@as(usize, 99), back.rows.items.len);
 
     // and the whole file still reads whole (control)
     try t.expectEqual(@as(usize, 100), (try read(a, bytes, "big")).rows.items.len);
@@ -1102,7 +1099,7 @@ test "XPORT v8 read (D-037): a stated count keeps a text-only member's closing b
     try t.expectEqualStrings("r1,r2," ++ "_," ** 22, try rowNames(a, try read(a, v8, "txt")));
 }
 
-test "XPORT read (D-037): bytes outside the 80-byte records are an error for every member kind" {
+test "XPORT read (D-037): line ends after a text-only member are left out, other bytes there are a cut record" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1114,18 +1111,23 @@ test "XPORT read (D-037): bytes outside the 80-byte records are an error for eve
     try r1.appendRow(&.{.{ .str = "x" }});
     var num = Dataset.init(a, "num");
     _ = try num.addColumn("n", .num);
-    try num.appendRow(&.{.{ .num = 1 }});
-    try num.appendRow(&.{.{ .num = 2 }});
-    for ([_]*Dataset{ &txt, &r1, &num }) |ds| {
+    try num.appendRow(&.{ .{ .num = 1 } });
+    try num.appendRow(&.{ .{ .num = 2 } });
+    for ([_]*Dataset{ &txt, &r1 }) |ds| {
         const base = try write(a, ds);
-        // a trailing LF or CR LF (a text-mode transfer): never rows, never
-        // a tolerated tail (r1 + LF used to read 81 records)
-        for ([_][]const u8{ "\n", "\r\n" }) |tail| {
-            const bad = try std.fmt.allocPrint(a, "{s}{s}", .{ base, tail });
-            try t.expectError(error.BadLength, read(a, bad, ds.name));
+        // a trailing LF or CR LF (a text-mode transfer) reads the member's
+        // rows, as the reader before D-037 read them (r1 + LF is 1 row, never
+        // 81 with the LF as the last)
+        for ([_][]const u8{ "\n", "\r\n", " \n" }) |tail| {
+            const tailed = try std.fmt.allocPrint(a, "{s}{s}", .{ base, tail });
+            try t.expectEqualStrings(try rowNames(a, ds), try rowNames(a, try read(a, tailed, ds.name)));
         }
-        try t.expectEqual(ds.rows.items.len, (try read(a, base, ds.name)).rows.items.len);
+        // any other byte there is a cut record
+        try t.expectError(error.NotXport, read(a, try std.fmt.allocPrint(a, "{s}z", .{base}), ds.name));
     }
+    // a member with a numeric column is read as before D-037: its padding
+    // block ends it at the first all-blank record, so a LF after it is not read
+    try t.expectEqual(@as(usize, 2), (try read(a, try std.fmt.allocPrint(a, "{s}\n", .{try write(a, &num)}), "num")).rows.items.len);
     // A whole extra block of 80 blanks cannot be told from blank records:
     // a member with a numeric column is unchanged (it ends at the first
     // all-blank record), a text-only member reads it as blank records.
