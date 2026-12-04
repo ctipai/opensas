@@ -784,9 +784,12 @@ header or function comment), with its guard and its check.
            in open code or in a macro's text (a macro called from there, a
            %THEN or %ELSE branch, a %DO body, an %INCLUDE file). That a
            statement starts is read forward over the program text since the
-           last step ran: a `;` inside a quoted literal (either quote,
-           doubled quotes kept inside), a `/* */` comment, a `* ...;` comment
-           statement or DATALINES data ends no statement. Everywhere else it
+           last step ran: a `;` inside a quoted literal (either quote; a
+           doubled quote reads as the literal closed and opened again, which
+           ends where it ends), a `/* */` comment or DATALINES data ends no
+           statement. A `* ...;` comment statement ends at its first `;`; it
+           "cannot contain internal semicolons or unmatched quotation marks"
+           (SAS 9.2 Language Reference: Dictionary, "Comment Statement"). Everywhere else it
            is refused, a limit of opensas and not SAS behaviour: SAS runs
            some of these calls; opensas refuses them and ends the run.
            Refused: inside a statement (a step statement, a quoted literal
@@ -829,8 +832,9 @@ header or function comment), with its guard and its check.
          %LOC2XPT is not added: the fork writes version 5 only.
   Check: tests/corpus/xport_v8_engine_rejects.sas, xpt2loc_members.sas,
          xpt2loc_count.sas, xpt2loc_errors.sas, xpt2loc_direct.sas, the
-         forty-six xpt2loc_gap_*.sas (one per refused place, and
-         xpt2loc_gap_whole_steps.sas),
+         forty-seven xpt2loc_gap_*.sas (one per refused place, with
+         xpt2loc_gap_whole_steps.sas and xpt2loc_gap_callexec_whole_step.sas
+         for the whole steps that still run),
          xport_v8_read.sas, xport_v8_longmember.sas,
          xport_v8_text_only_blank_records.sas,
          xport_v8_text_count_blank_records.sas, exist_xport_member.sas; the

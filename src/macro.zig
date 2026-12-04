@@ -1521,10 +1521,13 @@ fn stmtBoundary(emitted: []const u8) bool {
 }
 
 /// `emitted`, program text, read forward as SAS reads it (D-038): a `;` inside
-/// a quoted literal (`'...'` or `"..."`, a doubled quote kept inside), inside a
-/// `/* */` comment or inside a `* ...;` comment statement ends no statement,
-/// and the lines after DATALINES; (CARDS;, LINES;) up to the line that holds
-/// the `;` (`;;;;` after DATALINES4;, CARDS4; or LINES4;) are data.
+/// a quoted literal (`'...'` or `"..."`) or a `/* */` comment ends no
+/// statement, and the lines after DATALINES; (CARDS;, LINES;) up to the line
+/// that holds the `;` (`;;;;` after DATALINES4;, CARDS4; or LINES4;) are data.
+/// A doubled quote reads as the literal closed and opened again, which ends
+/// where the literal with the doubled quote ends. A `* ...;` comment statement
+/// reads as a statement: it ends at its first `;`, and it "cannot contain
+/// internal semicolons or unmatched quotation marks" (SAS's Comment statement).
 const ProgramScan = struct {
     /// The text ends where a statement starts (not inside a literal, a
     /// comment, data lines or a statement).
@@ -1541,23 +1544,11 @@ fn scanProgram(emitted: []const u8) ProgramScan {
     while (i < s.len) {
         const c = s[i];
         if (c == '\'' or c == '"') {
-            // a quoted literal; a doubled quote stays inside it
-            i += 1;
-            while (true) {
-                if (i >= s.len) {
-                    r.at_start = false; // the literal is still open
-                    return r;
-                }
-                if (s[i] == c) {
-                    if (i + 1 < s.len and s[i + 1] == c) {
-                        i += 2;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            i += 1;
+            const close = std.mem.indexOfScalarPos(u8, s, i + 1, c) orelse {
+                r.at_start = false; // the literal is still open
+                return r;
+            };
+            i = close + 1;
             r.at_start = false;
         } else if (c == '/' and i + 1 < s.len and s[i + 1] == '*') {
             const close = std.mem.indexOfPos(u8, s, i + 2, "*/") orelse {
@@ -1565,13 +1556,6 @@ fn scanProgram(emitted: []const u8) ProgramScan {
                 return r;
             };
             i = close + 2;
-        } else if (c == '*' and r.at_start) {
-            // a comment statement runs to its `;`
-            const semi = std.mem.indexOfScalarPos(u8, s, i, ';') orelse {
-                r.at_start = false;
-                return r;
-            };
-            i = semi + 1;
         } else if (c == ';') {
             r.at_start = true;
             i += 1;
