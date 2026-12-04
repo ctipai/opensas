@@ -2983,6 +2983,7 @@ pub fn setXpt2loc(f: ?Xpt2locFn) void {
 fn handleXpt2loc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8)) Error!usize {
     var args: Xpt2locArgs = .{ .libref = "work", .memlist = "_all_", .filespec = "" };
     var end = from;
+    var seen = [_]bool{false} ** 3;
     if (parenArg(src, from)) |pa| {
         end = pa.end;
         var depth: usize = 0;
@@ -3011,6 +3012,16 @@ fn handleXpt2loc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
                 };
                 const key = std.mem.trim(u8, piece[0..eq], " \t\r\n");
                 const val = std.mem.trim(u8, try resolveText(st, piece[eq + 1 ..]), " \t\r\n");
+                // a keyword given twice is an error; no SAS page found shows
+                // its message, so this is the smallest one (D-038)
+                const k: usize = if (eqi(key, "libref")) 0 else if (eqi(key, "memlist")) 1 else if (eqi(key, "filespec")) 2 else 3;
+                if (k < 3) {
+                    if (seen[k]) {
+                        try st.diags.macroErr(0, "The keyword parameter {s} was given a value twice.", .{try upperDup(st.a, key)});
+                        return end;
+                    }
+                    seen[k] = true;
+                }
                 if (eqi(key, "libref")) {
                     args.libref = val;
                 } else if (eqi(key, "memlist")) {

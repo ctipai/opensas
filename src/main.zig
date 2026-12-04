@@ -1169,9 +1169,8 @@ fn reportXportV8(diags: *sas.diag.Diagnostics, line: usize, path: []const u8) !v
 /// %XPT2LOC (D-038), called by the macro layer between steps: read every
 /// member of the transport file FILESPEC= (version 5 or 8) that MEMLIST= names
 /// into LIBREF=, by the member names the file holds, as SAS's macro writes
-/// `data &libref..<member>`. Messages SAS itself gives for the same causes:
-/// "No logical assign for filename", "Physical file does not exist",
-/// "Libref ... is not assigned".
+/// `data &libref..<member>` (`xpt2loc.zig` models the macro). The messages
+/// are the smallest ones that name the cause (D-038).
 fn runXpt2loc(ctx_ptr: *anyopaque, args: sas.macro.Xpt2locArgs) std.mem.Allocator.Error!void {
     const ctx: *StepCtx = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.ended) return;
@@ -1187,6 +1186,13 @@ fn runXpt2loc(ctx_ptr: *anyopaque, args: sas.macro.Xpt2locArgs) std.mem.Allocato
         userErr(ctx.diags, "No logical assign for filename {s}.", .{fs});
         return;
     };
+    // MEMLIST= as the macro's %make_memwant_fmt reads it, before the file
+    // is read; a list naming nothing builds no $MEMWANT format, so SAS's
+    // lookup fails (D-038)
+    const wanted = (try sas.xpt2loc.parseMemlist(a, args.memlist)) orelse {
+        userErr(ctx.diags, "%XPT2LOC: MEMLIST= names no member", .{});
+        return;
+    };
     const work = eqi(args.libref, "work");
     if (!work and findLibref(ctx.librefs.items, args.libref) == null) {
         userErr(ctx.diags, "Libref {s} is not assigned.", .{args.libref});
@@ -1200,41 +1206,8 @@ fn runXpt2loc(ctx_ptr: *anyopaque, args: sas.macro.Xpt2locArgs) std.mem.Allocato
         userErr(ctx.diags, "Physical file does not exist, {s}", .{path});
         return;
     };
-    const members = sas.xport.readLibrary(a, bytes) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NotXport => {
-            userErr(ctx.diags, "cannot load {s} (NotXport): the file exists but is damaged or truncated", .{path});
-            return;
-        },
-    };
-    // MEMLIST=: names separated by blanks, a quoted name with or without a
-    // closing N (a name literal), compared in upper case; _ALL_ is every member.
-    var wanted: std.ArrayList([]const u8) = .empty;
-    var all = false;
-    var i: usize = 0;
-    const ml = args.memlist;
-    while (i < ml.len) {
-        while (i < ml.len and (ml[i] == ' ' or ml[i] == '\t')) i += 1;
-        if (i >= ml.len) break;
-        var nm: []const u8 = undefined;
-        if (ml[i] == '\'' or ml[i] == '"') {
-            const q = ml[i];
-            const e = std.mem.indexOfScalarPos(u8, ml, i + 1, q) orelse ml.len;
-            nm = ml[i + 1 .. e];
-            i = @min(e + 1, ml.len);
-            if (i < ml.len and (ml[i] == 'n' or ml[i] == 'N')) i += 1;
-        } else {
-            const st = i;
-            while (i < ml.len and ml[i] != ' ' and ml[i] != '\t') i += 1;
-            nm = ml[st..i];
-        }
-        if (eqi(nm, "_all_")) all = true else try wanted.append(a, nm);
-    }
-    for (members) |ds| {
-        const take = all or for (wanted.items) |w| {
-            if (eqi(w, ds.name)) break true;
-        } else false;
-        if (!take) continue;
+    const res = try sas.xpt2loc.readLibrary(a, bytes, wanted);
+    for (res.members) |ds| {
         const full = if (work) ds.name else try std.fmt.allocPrint(a, "{s}.{s}", .{ args.libref, ds.name });
         ds.name = full;
         ctx.lib.put(full, ds) catch |e| switch (e) {
@@ -1242,6 +1215,9 @@ fn runXpt2loc(ctx_ptr: *anyopaque, args: sas.macro.Xpt2locArgs) std.mem.Allocato
             else => return, // the library reported why (a read-only libref)
         };
     }
+    // the generated step of a member SAS cannot read fails: the smallest
+    // ERROR, naming the file and the cause (D-038)
+    if (res.err) |why| userErr(ctx.diags, "%XPT2LOC: {s}: {s}", .{ path, why });
 }
 
 fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, toks: []const Token, loaded_ro: *std.ArrayList(*sas.dataset.Dataset), damaged: *std.StringHashMap(void), diags: *sas.diag.Diagnostics) !void {

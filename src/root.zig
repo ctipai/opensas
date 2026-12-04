@@ -12,6 +12,7 @@ pub const parser = @import("parser.zig");
 pub const io = @import("io.zig");
 pub const listing_center = @import("listing_center.zig");
 pub const xport = @import("xport.zig");
+pub const xpt2loc = @import("xpt2loc.zig");
 pub const sas7bdat = @import("sas7bdat.zig");
 pub const sas7bcat = @import("sas7bcat.zig");
 pub const eval = @import("eval.zig");
@@ -345,6 +346,7 @@ test {
     _ = @import("parser.zig");
     _ = @import("io.zig");
     _ = @import("xport.zig");
+    _ = @import("xpt2loc.zig");
     _ = @import("sas7bdat.zig");
     _ = @import("sas7bcat.zig");
     _ = @import("eval.zig");
