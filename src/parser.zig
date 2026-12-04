@@ -205,8 +205,12 @@ fn failGap(diags: *diag.Diagnostics, line: usize, comptime fmt: []const u8, args
 }
 
 /// The INFILE record forms "INFILE Statement: UNIX" lists: D, F, N, P, S370V,
-/// S370VB, S370VBS and V. INFILE reads F (with LRECL=) and V; the rest are
-/// gaps (D-037). Any other value is refused as before D-037.
+/// S370VB, S370VBS and V. INFILE reads F (with LRECL=); the rest but V are
+/// gaps (D-037). V and any other value are refused as before D-037: V
+/// truncates a record longer than LRECL=, which is not implemented.
+/// INFILE LRECL='s upper bound (D-037).
+pub const max_lrecl: usize = 1073741824;
+
 const doc_recfm = [_][]const u8{ "d", "f", "n", "p", "s370v", "s370vb", "s370vbs", "v" };
 
 fn isDocRecfm(v: []const u8) bool {
@@ -738,18 +742,17 @@ pub const Parser = struct {
                     lrecl_tok = n;
                 }
             } else if (self.atKw("recfm")) {
-                // RECFM=F reads fixed-length records (D-037); RECFM=V is the
-                // reader's own form. The other forms the UNIX page lists are
-                // not implemented: gap rc 2 (D-009). Any other value keeps the
-                // refusal every RECFM= had before D-037.
+                // RECFM=F reads fixed-length records (D-037). The other forms
+                // the UNIX page lists but V are not implemented: gap rc 2
+                // (D-009). V ("Records that are longer than the specified
+                // length are truncated", not implemented) and any other value
+                // keep the refusal every RECFM= had before D-037.
                 const kw = self.p.advance();
                 _ = self.p.eat(.eq);
                 const v = try self.p.expect(.name, "a record format after RECFM=");
                 if (std.ascii.eqlIgnoreCase(v.text, "f")) {
                     inf.recfm_f = true;
-                } else if (std.ascii.eqlIgnoreCase(v.text, "v")) {
-                    // the reader's own form
-                } else if (isDocRecfm(v.text)) {
+                } else if (isDocRecfm(v.text) and !std.ascii.eqlIgnoreCase(v.text, "v")) {
                     return failGap(self.p.diags, kw.line, "INFILE RECFM={s} is not supported", .{v.text});
                 } else {
                     return self.p.diags.fail(error.ParseError, kw.line, "INFILE option {s} is not supported", .{kw.text});
@@ -850,9 +853,11 @@ pub const Parser = struct {
                 return failGap(self.p.diags, line, "INFILE RECFM=F without LRECL= is not supported", .{});
             const n = inf.lrecl orelse
                 return self.p.diags.fail(error.ParseError, tok.line, "INFILE LRECL={s} is not a record length", .{tok.text});
-            // the documented range: 1 to 1,073,741,823 on UNIX
-            if (n == 0 or n > 1073741823)
-                return self.p.diags.fail(error.ParseError, line, "INFILE LRECL= must be between 1 and 1073741823", .{});
+            // "INFILE Statement: UNIX": "The maximum length is 1G." Read as
+            // 1,073,741,824 (2 to the 30th); whether SAS's bound is that or
+            // one less is not shown by a page.
+            if (n == 0 or n > max_lrecl)
+                return self.p.diags.fail(error.ParseError, line, "INFILE LRECL= must be between 1 and 1073741824", .{});
         }
         _ = try self.p.expect(.semicolon, "';' after infile");
         return .{ .infile = inf };
@@ -4050,11 +4055,11 @@ test "infile: RECFM=F with LRECL= parses; other forms are gaps, junk is a user e
     const a = arena.allocator();
     var diags = diag.Diagnostics.init(a);
 
-    const p = try prog(a, &diags, "infile \"f\" recfm=f lrecl=80;\ninfile \"f\" lrecl=5 recfm=F;\ninfile \"f\" recfm=v lrecl=9;\ninfile \"f\" lrecl=9;");
+    const p = try prog(a, &diags, "infile \"f\" recfm=f lrecl=80;\ninfile \"f\" lrecl=5 recfm=F;\ninfile \"f\" lrecl=9;\ninfile \"f\" recfm=f lrecl=1073741824;");
     try testing.expect(p[0].infile.recfm_f and p[0].infile.lrecl.? == 80);
     try testing.expect(p[1].infile.recfm_f and p[1].infile.lrecl.? == 5);
-    try testing.expect(!p[2].infile.recfm_f); // V: the reader's own form
-    try testing.expect(!p[3].infile.recfm_f); // LRECL= alone stays inert
+    try testing.expect(!p[2].infile.recfm_f); // LRECL= alone stays inert
+    try testing.expect(p[3].infile.lrecl.? == 1073741824); // the page's 1G
 
     // every documented form but F and V is a gap, with LRECL= or without
     var gaps: std.ArrayList([]const u8) = .empty;
@@ -4074,7 +4079,7 @@ test "infile: RECFM=F with LRECL= parses; other forms are gaps, junk is a user e
     }
     // without RECFM=F, LRECL= is ignored whatever its value, as before
     _ = try prog(a, &diags, "infile \"f\" lrecl=80.5;\ninfile \"f\" lrecl=1e3;\ninfile \"f\" lrecl=123456789012345678901;");
-    const user_errors = [_][]const u8{ "infile \"f\" recfm=q;", "infile \"f\" recfm=fb lrecl=5;", "infile \"f\" recfm=u;", "infile \"f\" recfm=f lrecl=0;", "infile \"f\" recfm=f lrecl=abc;", "infile \"f\" recfm=f lrecl=80.5;", "infile \"f\" recfm=f lrecl=123456789012345678901;" };
+    const user_errors = [_][]const u8{ "infile \"f\" recfm=v;", "infile \"f\" recfm=v lrecl=5;", "infile \"f\" recfm=f lrecl=1073741825;", "infile \"f\" recfm=q;", "infile \"f\" recfm=fb lrecl=5;", "infile \"f\" recfm=u;", "infile \"f\" recfm=f lrecl=0;", "infile \"f\" recfm=f lrecl=abc;", "infile \"f\" recfm=f lrecl=80.5;", "infile \"f\" recfm=f lrecl=123456789012345678901;" };
     for (user_errors) |src| {
         diag.resetGap();
         var d = diag.Diagnostics.init(a);
