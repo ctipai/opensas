@@ -1199,6 +1199,10 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                         }
                     } else |e| switch (e) {
                         error.OutOfMemory => return error.OutOfMemory,
+                        error.BadLength => {
+                            try diags.report(.err, t.line, "cannot load {s}: the file exists but is damaged or truncated: its length is not a multiple of 80 (bytes outside the transport format)", .{two.lr.dir});
+                            try damaged.put(t.text, {});
+                        },
                         // NOTE-truncreadmsg: a PRESENT but unreadable member
                         // (truncated/damaged sas7bdat/xpt) was swallowed here
                         // and surfaced downstream as "File X does not exist" —
@@ -1233,6 +1237,11 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                 }
             } else |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.BadLength => {
+                    try diags.report(.err, t.line, "cannot load {s}: the file exists but is damaged or truncated: its length is not a multiple of 80 (bytes outside the transport format)", .{path});
+                    try damaged.put(t.text, {});
+                    break;
+                },
                 // NOTE-truncreadmsg (as above): report the present-but-damaged
                 // member and STOP probing — falling through to a stale .csv
                 // sidecar would silently read superseded data (D-002).

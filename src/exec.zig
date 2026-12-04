@@ -4010,6 +4010,15 @@ pub const Executor = struct {
                     // A file whose length is no multiple of n stops the step.
                     const n = inf.lrecl.?;
                     while (true) {
+                        // Nothing left: stop before allocating a record, so an
+                        // empty file costs nothing whatever LRECL= says.
+                        _ = r.peekByte() catch |e| switch (e) {
+                            error.EndOfStream => break,
+                            error.ReadFailed => {
+                                self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
+                                return error.ExecError;
+                            },
+                        };
                         const buf = try self.arena.alloc(u8, n);
                         const got = r.readSliceShort(buf) catch {
                             self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
@@ -13240,6 +13249,12 @@ test "INFILE RECFM=F LRECL=n: records of n bytes as they are, line ends included
     const two = try x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 6, .firstobs = 2, .obs = 2 });
     try t.expectEqual(@as(usize, 1), two.len);
     try t.expectEqualSlices(u8, got[1], two[0]);
+    // an empty file is no records, and no record buffer is allocated: a
+    // length no allocator can give costs nothing
+    const empty = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/empty.dat", .{tmp.sub_path});
+    try Io.Dir.cwd().writeFile(io_, .{ .sub_path = empty, .data = "" });
+    try t.expectEqual(@as(usize, 0), (try x.readInfileLines(.{ .path = empty, .recfm_f = true, .lrecl = std.math.maxInt(usize) >> 1 })).len);
+    try t.expect(!f.diags.hasErrors());
     // 18 bytes are not records of 4: the step stops, no short record
     try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 4 }));
     try t.expect(f.diags.hasErrors());

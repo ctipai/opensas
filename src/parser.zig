@@ -199,16 +199,19 @@ fn startsWithI(text: []const u8, prefix: []const u8) bool {
 /// loudUnsup's shape). ONLY for guards matching a SPECIFIC valid construct
 /// (a named modifier/keyword) — a catch-all that also swallows typos stays a
 /// plain user-error `fail` (see audit-exitcodecontract.md §5).
-/// The documented INFILE/FILENAME record forms (F is read, V is the reader's own).
-fn isDocRecfm(v: []const u8) bool {
-    const list = [_][]const u8{ "f", "n", "p", "vb", "vs", "vbs", "u", "d" };
-    for (list) |x| if (std.ascii.eqlIgnoreCase(v, x)) return true;
-    return false;
-}
-
 fn failGap(diags: *diag.Diagnostics, line: usize, comptime fmt: []const u8, args: anytype) Error {
     diag.markGap();
     return diags.fail(error.ParseError, line, fmt, args);
+}
+
+/// The documented INFILE record forms: the UNIX host's D, F, N, P, S370V,
+/// S370VB, S370VBS and V, and the forms FILENAME's list already held (FB, VB,
+/// VS, VBS, U). INFILE reads F (with LRECL=) and V; the rest are gaps (D-037).
+const doc_recfm = [_][]const u8{ "d", "f", "n", "p", "s370v", "s370vb", "s370vbs", "v", "fb", "vb", "vs", "vbs", "u" };
+
+fn isDocRecfm(v: []const u8) bool {
+    for (doc_recfm) |x| if (std.ascii.eqlIgnoreCase(v, x)) return true;
+    return false;
 }
 
 pub const Parser = struct {
@@ -695,6 +698,7 @@ pub const Parser = struct {
         // reads the embedded datalines block — with options (DLM=/DSD/FIRSTOBS=) —
         // instead of an external file (ISS-infiledevice). Otherwise a quoted path.
         var inf = ast.Infile{ .path = undefined };
+        var lrecl_tok: ?pe.Token = null; // the LRECL= value, for RECFM=F's check
         if (self.atKw("datalines") or self.atKw("datalines4") or self.atKw("cards") or self.atKw("cards4")) {
             inf.path = self.p.advance().text;
             inf.inline_data = true;
@@ -727,9 +731,11 @@ pub const Parser = struct {
                 _ = self.p.advance();
                 _ = self.p.eat(.eq);
                 if (self.p.check(.number)) {
+                    // A value that is no whole number (80.5, 1e3, 20 digits)
+                    // is ignored, as before, unless RECFM=F needs it (below).
                     const n = self.p.advance();
-                    inf.lrecl = std.fmt.parseInt(usize, n.text, 10) catch
-                        return self.p.diags.fail(error.ParseError, n.line, "INFILE LRECL= expects an integer", .{});
+                    inf.lrecl = std.fmt.parseInt(usize, n.text, 10) catch null;
+                    lrecl_tok = n;
                 }
             } else if (self.atKw("recfm")) {
                 // RECFM=F reads fixed-length records (D-037); RECFM=V is the
@@ -839,8 +845,10 @@ pub const Parser = struct {
             if (inf.inline_data)
                 return failGap(self.p.diags, line, "INFILE RECFM=F is not supported for in-line data", .{});
             // SAS takes its default LRECL; opensas asks for it (gap rc 2).
-            const n = inf.lrecl orelse
+            const tok = lrecl_tok orelse
                 return failGap(self.p.diags, line, "INFILE RECFM=F without LRECL= is not supported", .{});
+            const n = inf.lrecl orelse
+                return self.p.diags.fail(error.ParseError, tok.line, "INFILE LRECL={s} is not a record length", .{tok.text});
             if (n == 0 or n > 1073741823)
                 return self.p.diags.fail(error.ParseError, line, "INFILE LRECL= must be between 1 and 1073741823", .{});
         }
@@ -4046,14 +4054,25 @@ test "infile: RECFM=F with LRECL= parses; other forms are gaps, junk is a user e
     try testing.expect(!p[2].infile.recfm_f); // V: the reader's own form
     try testing.expect(!p[3].infile.recfm_f); // LRECL= alone stays inert
 
-    const gaps = [_][]const u8{ "infile \"f\" recfm=n;", "infile \"f\" recfm=n lrecl=5;", "infile \"f\" lrecl=5 recfm=n;", "infile \"f\" recfm=vb;", "infile \"f\" recfm=f;", "infile datalines recfm=f lrecl=5;" };
-    for (gaps) |src| {
+    // every documented form but F and V is a gap, with LRECL= or without
+    var gaps: std.ArrayList([]const u8) = .empty;
+    for (doc_recfm) |form| {
+        if (std.mem.eql(u8, form, "f") or std.mem.eql(u8, form, "v")) continue;
+        try gaps.append(a, try std.fmt.allocPrint(a, "infile \"f\" recfm={s};", .{form}));
+        try gaps.append(a, try std.fmt.allocPrint(a, "infile \"f\" recfm={s} lrecl=5;", .{form}));
+        try gaps.append(a, try std.fmt.allocPrint(a, "infile \"f\" lrecl=5 recfm={s};", .{form}));
+    }
+    try gaps.appendSlice(a, &.{ "infile \"f\" recfm=f;", "infile datalines recfm=f lrecl=5;" });
+    try testing.expectEqual(@as(usize, 13), doc_recfm.len);
+    for (gaps.items) |src| {
         diag.resetGap();
         var d = diag.Diagnostics.init(a);
         try testing.expectError(error.ParseError, prog(a, &d, src));
         try testing.expectEqual(@as(u8, 2), diag.exitCode(diag.gapHit(), d.hasErrors()));
     }
-    const user_errors = [_][]const u8{ "infile \"f\" recfm=q;", "infile \"f\" recfm=f lrecl=0;", "infile \"f\" recfm=f lrecl=abc;" };
+    // without RECFM=F, LRECL= is ignored whatever its value, as before
+    _ = try prog(a, &diags, "infile \"f\" lrecl=80.5;\ninfile \"f\" lrecl=1e3;\ninfile \"f\" lrecl=123456789012345678901;");
+    const user_errors = [_][]const u8{ "infile \"f\" recfm=q;", "infile \"f\" recfm=f lrecl=0;", "infile \"f\" recfm=f lrecl=abc;", "infile \"f\" recfm=f lrecl=80.5;", "infile \"f\" recfm=f lrecl=123456789012345678901;" };
     for (user_errors) |src| {
         diag.resetGap();
         var d = diag.Diagnostics.init(a);

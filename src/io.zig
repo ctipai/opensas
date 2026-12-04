@@ -120,7 +120,7 @@ const sas7bdat = @import("sas7bdat.zig");
 
 /// LIBNAME engine hook: read an XPORT (`.xpt`) file's bytes as a Dataset. The
 /// reader lives in `xport.zig`; this is the io-layer entry the loader calls.
-pub fn readXport(a: std.mem.Allocator, bytes: []const u8, name: []const u8) xport.Error!*Dataset {
+pub fn readXport(a: std.mem.Allocator, bytes: []const u8, name: []const u8) xport.ReadError!*Dataset {
     return xport.read(a, bytes, name);
 }
 
@@ -154,7 +154,7 @@ pub const member_exts = [_][]const u8{ ".sas7bdat", ".xpt", ".csv" };
 /// null for any other extension. This is the single place that maps a filename
 /// to an engine, for both directory members (`dir/member.ext`) and a libref
 /// pointed straight at one file.
-pub fn readByExt(a: std.mem.Allocator, path: []const u8, bytes: []const u8, name: []const u8) (sas7bdat.Error || xport.Error || diag.Error)!?*Dataset {
+pub fn readByExt(a: std.mem.Allocator, path: []const u8, bytes: []const u8, name: []const u8) (sas7bdat.Error || xport.ReadError || diag.Error)!?*Dataset {
     if (endsWithIgnoreCase(path, ".csv")) return try readCsv(a, bytes, name);
     if (endsWithIgnoreCase(path, ".xpt")) return try xport.read(a, bytes, name);
     if (endsWithIgnoreCase(path, ".sas7bdat")) return try sas7bdat.read(a, bytes, name);
