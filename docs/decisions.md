@@ -783,36 +783,70 @@ header or function comment), with its guard and its check.
            runs only where it is written directly where a statement starts,
            in open code or in a macro's text (a macro called from there, a
            %THEN or %ELSE branch, a %DO body, an %INCLUDE file). That a
-           statement starts is read forward over the program text since the
-           last step ran: a `;` inside a quoted literal (either quote; a
-           doubled quote reads as the literal closed and opened again, which
-           ends where it ends), a `/* */` comment or DATALINES data ends no
-           statement. A `* ...;` comment statement ends at its first `;`; it
-           "cannot contain internal semicolons or unmatched quotation marks"
-           (SAS 9.2 Language Reference: Dictionary, "Comment Statement"). Everywhere else it
-           is refused, a limit of opensas and not SAS behaviour: SAS runs
-           some of these calls; opensas refuses them and ends the run.
+           statement starts is read forward over the whole program text from
+           its start, as it reaches the interpreter: a `;` inside a quoted
+           literal (either quote; a doubled quote reads as the literal closed
+           and opened again, which ends where it ends), a `/* */` comment or
+           data lines ends no statement. Data lines are read as the
+           interpreter reads them: after DATALINES;, CARDS; or LINES; they end
+           at the line whose first character other than a blank, a tab or a
+           carriage return is `;`, and after DATALINES4; or CARDS4; at the
+           line that starts so with `;;;;`. A `* ...;` comment statement ends
+           at its first `;`; it "cannot contain internal semicolons or
+           unmatched quotation marks" (SAS 9.2 Language Reference:
+           Dictionary, "Comment Statement"). The reading fails closed: once
+           it cannot vouch for the program text, no later call is taken as
+           written where a statement starts. It cannot vouch for text that
+           reached the interpreter ending anywhere but where a statement
+           starts, such as inside a literal, a comment or data lines (the
+           program was cut there by a reader that saw it otherwise), data lines holding a quote or `/*` (the macro
+           processor and the chunker read a literal or a comment there), a `;`
+           inside a line of DATALINES, CARDS or LINES data (the interpreter
+           keeps the line as data; SAS's DATALINES statement leaves data that
+           holds semicolons to DATALINES4), text after the `;` or `;;;;` that
+           ends data lines (the interpreter does not read it), DATALINES; with its `;` on a later line, and LINES4;
+           (the interpreter does not read data there). Everywhere else the
+           call is refused, a limit of opensas and not SAS behaviour.
            Refused: inside a statement (a step statement, a quoted literal
-           after its `;`); in any text resolved apart from the program's own
-           scan: the re-scan of %STR, %QUOTE, %BQUOTE, %NRBQUOTE, %NRQUOTE and
-           %UNQUOTE (also `%unquote(&a)` with a=%nrstr(%xpt2loc(...))), a
-           %LET value, %PUT text, a %IF condition, %DO bounds, a %DO %WHILE or
-           %UNTIL condition, %GLOBAL, %LOCAL or %SYMDEL names, a %GOTO label,
+           after its `;`, data lines); after text the reading cannot vouch
+           for; in any text resolved apart from the program's own scan: the
+           re-scan of %STR, %QUOTE, %BQUOTE, %NRBQUOTE, %NRQUOTE and %UNQUOTE
+           (also `%unquote(&a)` with a=%nrstr(%xpt2loc(...)), and
+           `%unquote(&cv)` with cv set by CALL SYMPUT), a %LET value, %PUT
+           text, a %IF condition, %DO bounds, a %DO %WHILE or %UNTIL
+           condition, %GLOBAL, %LOCAL or %SYMDEL names, a %GOTO label,
            %SYSCALL arguments, the argument of %SYSFUNC, %QSYSFUNC, %EVAL,
            %SYSEVALF, %SYSGET, %SUPERQ, %SYMEXIST, %SYSMACEXIST, %SYSRC and
            every other macro function, a macro's keyword or positional
            parameter value, another %XPT2LOC's argument; and text CALL
            EXECUTE queues. Each is one ERROR, "%XPT2LOC is supported only
            directly where a statement starts, in open code or in a macro's
-           text", and the run ends there as at %ABORT in a macro: the whole
-           steps before the call run (up to a RUN; or QUIT;, the end of data
-           lines, or a DATA or PROC statement), the unfinished step the call
-           stands in does not, nothing after the call is expanded or run, and
-           no data set is read (a DATA step that queued the call by CALL
-           EXECUTE runs to its end first). The setup pass runs nothing.
-           Reason: inside other text SAS puts the generated steps into that
-           text; opensas generates no text, so it cannot run such a call as
+           text" (after the interpreter's own ERROR for text it ran before
+           the call, such as data lines cut short), and the run ends there as
+           at %ABORT in a macro: the whole steps before the call run (up to a
+           RUN; or QUIT;, the end of data lines, or a DATA or PROC
+           statement), the unfinished step the call stands in does not, and
+           neither do complete global statements (TITLE, LIBNAME, ...) or
+           complete PROC SQL statements after the last whole step; nothing
+           after the call is expanded or run, and no data set is read (a DATA
+           step that queued the call by CALL EXECUTE runs to its end first).
+           After text the reading cannot vouch for, no step before the call
+           runs that had not run already. The setup pass runs nothing.
+           Reasoning, not sourced: inside other text SAS would put the
+           generated steps into that text, and SAS would run some of these
+           calls; opensas generates no text, so it cannot run such a call as
            SAS does. Refusing it is the smallest behaviour, named.
+         - Limits older than %XPT2LOC, of the macro layer for any macro call,
+           where a call written where a statement starts is not resolved and
+           the interpreter reports "unexpected character '%'" (rc 1), nothing
+           read: after data lines holding an apostrophe or `/*` (the macro
+           processor reads a literal or a comment on from there); after the
+           word RUN or QUIT where a statement starts with no `;` before the
+           call (`run %xpt2loc(...)`: the text up to the next `;` goes to the
+           interpreter as that statement unread for macro calls, which also
+           reports the statement it ran into); and a call held in a macro
+           variable's value written as `&cv` (the value is not read again
+           for a macro call), where SAS would run it.
          - Messages: a positional parameter is "More positional parameters
            found than defined." (the macro processor's message as SAS logs
            show it). The others are the smallest messages that name the
@@ -832,9 +866,12 @@ header or function comment), with its guard and its check.
          %LOC2XPT is not added: the fork writes version 5 only.
   Check: tests/corpus/xport_v8_engine_rejects.sas, xpt2loc_members.sas,
          xpt2loc_count.sas, xpt2loc_errors.sas, xpt2loc_direct.sas, the
-         forty-seven xpt2loc_gap_*.sas (one per refused place, with
-         xpt2loc_gap_whole_steps.sas and xpt2loc_gap_callexec_whole_step.sas
-         for the whole steps that still run),
+         xpt2loc_direct_crlf.sas, the sixty-two xpt2loc_gap_*.sas (one per
+         refused place, with xpt2loc_gap_whole_steps.sas,
+         xpt2loc_gap_callexec_whole_step.sas and
+         xpt2loc_gap_datalines_whole_step.sas for the whole steps that still
+         run, and xpt2loc_gap_halt_sql.sas and xpt2loc_gap_halt_global.sas
+         for the statements that do not), the four xpt2loc_limit_*.sas,
          xport_v8_read.sas, xport_v8_longmember.sas,
          xport_v8_text_only_blank_records.sas,
          xport_v8_text_count_blank_records.sas, exist_xport_member.sas; the

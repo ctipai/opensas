@@ -1,0 +1,7 @@
+# corpus assertions
+words before
+log-words ERROR(expanded L2): unexpected character '%' ERROR(expanded L1): statement put is not valid in open code (or it is used out of proper order)
+stderr-count 2 ERROR
+stderr-count 0 ERROR: %XPT2LOC is supported only directly where a statement starts, in open code or in a macro's text
+stderr-count 0 after
+stdout-count 0 alpha=

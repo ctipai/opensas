@@ -1,0 +1,7 @@
+# corpus assertions
+words before
+log-words ERROR(expanded L6): unterminated string literal ERROR: %XPT2LOC is supported only directly where a statement starts, in open code or in a macro's text
+stderr-count 2 ERROR
+stderr-count 1 ERROR: %XPT2LOC is supported only directly where a statement starts, in open code or in a macro's text
+stderr-count 0 after
+stdout-count 0 alpha=

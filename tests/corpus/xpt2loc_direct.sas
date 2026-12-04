@@ -5,8 +5,8 @@
    (ALPHA: id a01 and a02; BETA). Where text before the call is an unfinished
    step that writes ALPHA, that text runs first and the call then replaces
    ALPHA, so ALPHA holds the file's values. A `;` inside a quoted literal
-   (either quote, doubled quotes), a comment or DATALINES ends no statement,
-   but a statement after them starts one.
+   (either quote, doubled quotes), a comment or CARDS4 data ends no
+   statement, but a statement after them starts one.
    expect-rc: 0 */
 filename tf "tests/corpus/includes/xpt_v5_two_members.xpt";
 %macro chk(tag);
@@ -72,14 +72,15 @@ title;
 * a comment; %xpt2loc(filespec=tf)
 %chk(after a comment statement)
 data alpha; input id $; datalines;
-"q
+q
 ;
 %xpt2loc(filespec=tf)
-%first(after datalines holding a double quote)
+%first(after datalines)
 %chk(after datalines)
 data alpha; input id $; cards4;
-"r
-;;;;
+r;s
+ ;r;;;;
+  ;;;;
 %xpt2loc(filespec=tf)
-%first(after cards4 holding a double quote)
+%first(after cards4 holding semicolons)
 %chk(after cards4)

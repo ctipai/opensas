@@ -20,7 +20,7 @@ doubled double quotes: alpha=1 beta=1
 doubled single quotes: alpha=1 beta=1
 a quote inside a comment: alpha=1 beta=1
 after a comment statement: alpha=1 beta=1
-after datalines holding a double quote: id=a01
+after datalines: id=a01
 after datalines: alpha=1 beta=1
-after cards4 holding a double quote: id=a01
+after cards4 holding semicolons: id=a01
 after cards4: alpha=1 beta=1

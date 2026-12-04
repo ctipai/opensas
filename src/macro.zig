@@ -324,6 +324,12 @@ const State = struct {
     /// A refused %XPT2LOC ended the run (D-038): like `aborting`, and the
     /// statement the call stood in, with the rest of its step, is not run.
     xpt2loc_halt: bool = false,
+    /// Some program text already handed to the interpreter (a flushed step,
+    /// a chunk's remainder), read forward from the program's start, could
+    /// not be vouched for (ProgramScan.sure) or did not end where a statement
+    /// starts (D-038): no later %XPT2LOC is taken as written where a
+    /// statement starts.
+    prog_unsure: bool = false,
     /// A Session is a real user-facing run; the free `expand` is the CLI setup
     /// pass (junk diags) or a unit test. %PUT writes a plain log line straight
     /// to stderr only in a real run (GAP-macroputnote); everywhere else it
@@ -763,7 +769,8 @@ pub const Session = struct {
         try process(&self.st, src, &out);
         // a refused %XPT2LOC ended the run: the whole steps before it run,
         // the unfinished step it stands in does not (D-038)
-        if (self.st.xpt2loc_halt) return unmaskTriggers(self.st.a, out.items[0..scanProgram(out.items).steps_end]);
+        if (self.st.xpt2loc_halt) return unmaskTriggers(self.st.a, out.items[0..wholeSteps(&self.st, out.items)]);
+        handOff(&self.st, out.items);
         return unmaskTriggers(self.st.a, out.items);
     }
 };
@@ -1284,6 +1291,7 @@ fn process(st: *State, src: []const u8, out: *std.ArrayList(u8)) Error!void {
             try out.appendSlice(st.a, src[i..e]);
             i = e;
             try traceGenerated(st, out);
+            handOff(st, out.items);
             try st.exec_fn.?(st.exec_ctx.?, try unmaskTriggers(st.a, out.items));
             out.clearRetainingCapacity();
             st.mprint_cursor = 0;
@@ -1520,10 +1528,12 @@ fn stmtBoundary(emitted: []const u8) bool {
     return true; // start of the buffer
 }
 
-/// `emitted`, program text, read forward as SAS reads it (D-038): a `;` inside
-/// a quoted literal (`'...'` or `"..."`) or a `/* */` comment ends no
-/// statement, and the lines after DATALINES; (CARDS;, LINES;) up to the line
-/// that holds the `;` (`;;;;` after DATALINES4;, CARDS4; or LINES4;) are data.
+/// Program text read forward as SAS reads it (D-038): a `;` inside a quoted
+/// literal (`'...'` or `"..."`) or a `/* */` comment ends no statement, and the
+/// lines after a DATALINES; or CARDS; statement (LINES;), up to the line whose
+/// first character other than a blank, a tab or a carriage return is `;`, are
+/// data, as are the lines after DATALINES4; or CARDS4; up to the line that
+/// starts so with `;;;;`: the lines the interpreter takes as data (lexer.zig).
 /// A doubled quote reads as the literal closed and opened again, which ends
 /// where the literal with the doubled quote ends. A `* ...;` comment statement
 /// reads as a statement: it ends at its first `;`, and it "cannot contain
@@ -1535,24 +1545,36 @@ const ProgramScan = struct {
     /// The text before this offset is whole steps: it ends after a RUN; or
     /// QUIT; statement or data lines, or where a DATA or PROC statement starts.
     steps_end: usize,
+    /// False where the reading cannot be vouched for: the text ends inside a
+    /// literal, a comment or data lines (so a cut there was drawn by a reader
+    /// that saw it otherwise), or it holds data lines that the macro
+    /// processor's or the chunker's quote and comment tracking reads otherwise
+    /// (a quote or `/*` in them), or that SAS may read otherwise (a `;` inside
+    /// a DATALINES line, text after their closing `;`), or a statement
+    /// the interpreter and SAS read otherwise (DATALINES with its `;` on a later
+    /// line, LINES4;). The run never trusts a later statement start (D-038).
+    sure: bool,
 };
+fn isBlank(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
 fn scanProgram(emitted: []const u8) ProgramScan {
     const s = emitted;
-    var r: ProgramScan = .{ .at_start = true, .steps_end = 0 };
+    var r: ProgramScan = .{ .at_start = true, .steps_end = 0, .sure = true };
     var i: usize = 0;
     var ends_step = false; // the current statement is RUN or QUIT
     while (i < s.len) {
         const c = s[i];
         if (c == '\'' or c == '"') {
             const close = std.mem.indexOfScalarPos(u8, s, i + 1, c) orelse {
-                r.at_start = false; // the literal is still open
+                r.sure = false; // the literal is still open
                 return r;
             };
             i = close + 1;
             r.at_start = false;
         } else if (c == '/' and i + 1 < s.len and s[i + 1] == '*') {
             const close = std.mem.indexOfPos(u8, s, i + 2, "*/") orelse {
-                r.at_start = false;
+                r.sure = false; // the comment is still open
                 return r;
             };
             i = close + 2;
@@ -1561,30 +1583,53 @@ fn scanProgram(emitted: []const u8) ProgramScan {
             i += 1;
             if (ends_step) r.steps_end = i;
             ends_step = false;
-        } else if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
+        } else if (isBlank(c)) {
             i += 1;
         } else if (r.at_start and isNameStart(c)) {
             var e = i;
             while (e < s.len and isNameChar(s[e])) e += 1;
             const word = s[i..e];
             var k = e;
-            while (k < s.len and (s[k] == ' ' or s[k] == '\t' or s[k] == '\n' or s[k] == '\r')) k += 1;
+            while (k < s.len and isBlank(s[k])) k += 1;
             r.at_start = false;
             // `run=1;` or `data=2;` is an assignment, not that statement
             const keyword = !(k < s.len and s[k] == '=');
             if (keyword and (eqi(word, "data") or eqi(word, "proc"))) r.steps_end = i;
             ends_step = keyword and (eqi(word, "run") or eqi(word, "quit"));
             i = e;
-            if (k < s.len and s[k] == ';') {
-                const four = eqi(word, "datalines4") or eqi(word, "cards4") or eqi(word, "lines4");
-                if (four or eqi(word, "datalines") or eqi(word, "cards") or eqi(word, "lines")) {
-                    // the data start on the next line and end at the line
-                    // that holds the `;` (or `;;;;`), which ends the step
-                    const nl = std.mem.indexOfScalarPos(u8, s, k, '\n') orelse return r;
-                    const end_at = (if (four) std.mem.indexOfPos(u8, s, nl, ";;;;") else std.mem.indexOfScalarPos(u8, s, nl, ';')) orelse return r;
-                    i = end_at + (if (four) @as(usize, 4) else 1);
-                    r.at_start = true;
-                    r.steps_end = i;
+            const four = eqi(word, "datalines4") or eqi(word, "cards4");
+            const data_kw = four or eqi(word, "datalines") or eqi(word, "cards") or eqi(word, "lines");
+            if (k < s.len and s[k] == ';' and (data_kw or eqi(word, "lines4"))) {
+                // the interpreter takes data only from `;` after blanks and tabs
+                var b = e;
+                while (b < s.len and (s[b] == ' ' or s[b] == '\t')) b += 1;
+                if (b != k or !data_kw) { // SAS reads data there, the interpreter does not
+                    r.sure = false;
+                    continue;
+                }
+                // the rest of the line is not read; the data start on the
+                // next (until then at_start stays false)
+                const nl = std.mem.indexOfScalarPos(u8, s, k, '\n') orelse return r;
+                if (dataUnsure(s[k + 1 .. nl])) r.sure = false;
+                var ls = nl + 1;
+                while (true) {
+                    const le = std.mem.indexOfScalarPos(u8, s, ls, '\n') orelse s.len;
+                    const line = std.mem.trimStart(u8, s[ls..le], " \t");
+                    const mark: usize = if (four) 4 else 1;
+                    const ends = if (four) std.mem.startsWith(u8, line, ";;;;") else (line.len > 0 and line[0] == ';');
+                    if (ends) {
+                        // the interpreter does not read the rest of this line
+                        if (std.mem.trim(u8, line[mark..], " \t\r").len > 0) r.sure = false;
+                        i = if (le < s.len) le + 1 else le;
+                        r.at_start = true;
+                        r.steps_end = i;
+                        break;
+                    }
+                    // a `;` inside a DATALINES line: data for the
+                    // interpreter, data with semicolons is DATALINES4's for SAS
+                    if (dataUnsure(line) or (!four and std.mem.indexOfScalar(u8, line, ';') != null)) r.sure = false;
+                    if (le >= s.len) return r; // still in the data: at_start is false
+                    ls = le + 1;
                 }
             }
         } else {
@@ -1593,6 +1638,32 @@ fn scanProgram(emitted: []const u8) ProgramScan {
         }
     }
     return r;
+}
+
+/// Read `text`, handed to the interpreter now: every text handed to it so
+/// far must end where a statement starts, read surely, for a later
+/// %XPT2LOC to be taken as written where a statement starts
+/// (State.prog_unsure).
+fn handOff(st: *State, text: []const u8) void {
+    if (!handOffSure(text)) st.prog_unsure = true;
+}
+fn handOffSure(text: []const u8) bool {
+    const r = scanProgram(text);
+    return r.sure and r.at_start;
+}
+
+/// The whole steps at the start of `text` that a refused %XPT2LOC still lets
+/// run: none once the program's reading cannot be vouched for.
+fn wholeSteps(st: *const State, text: []const u8) usize {
+    if (st.prog_unsure) return 0;
+    const r = scanProgram(text);
+    return if (r.sure) r.steps_end else 0;
+}
+
+/// A data line the macro processor and the chunker read otherwise than SAS: a
+/// quote or `/*` in it opens a literal or a comment for them, not for SAS.
+fn dataUnsure(line: []const u8) bool {
+    return std.mem.indexOfAny(u8, line, "'\"") != null or std.mem.indexOf(u8, line, "/*") != null;
 }
 
 /// `src[i..]` begins with keyword `word` (case-insensitive) not followed by a
@@ -3145,9 +3216,11 @@ fn handleXpt2loc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
     // value, a function's or a macro's argument, a quoting function's or
     // %UNQUOTE's re-scan), or queued by CALL EXECUTE — it is refused, a limit
     // of opensas (D-038), and the run ends there as at %ABORT in a macro:
-    // nothing after it is expanded or run.
+    // nothing after it is expanded or run. It is refused too once any of the
+    // program's text could not be vouched for (prog_unsure, ProgramScan.sure).
     if (st.exec_fn == null and !st.plain_put) return end; // the CLI setup pass
-    if (st.exec_fn == null or st.stmt_text_depth > 0 or !scanProgram(out.items).at_start) {
+    const here = scanProgram(out.items);
+    if (st.exec_fn == null or st.stmt_text_depth > 0 or st.prog_unsure or !here.sure or !here.at_start) {
         diag.markGap();
         try st.diags.macroErr(0, "%XPT2LOC is supported only directly where a statement starts, in open code or in a macro's text", .{});
         st.returning = true;
@@ -3155,7 +3228,8 @@ fn handleXpt2loc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
         st.xpt2loc_halt = true;
         return end;
     }
-    // Run the text before the call first, as at a step boundary.
+    // Run the text before the call first, as at a step boundary (it was just
+    // read surely, ending where a statement starts: prog_unsure stays).
     if (out.items.len > 0) {
         try traceGenerated(st, out);
         try st.exec_fn.?(st.exec_ctx.?, try unmaskTriggers(st.a, out.items));
@@ -8208,33 +8282,85 @@ test "a failed allocation inside a %SYSFUNC call is an error, never a '.'" {
 
 test "%XPT2LOC (D-038): the program text read forward for a statement start and whole steps" {
     const t = std.testing;
+    const P = struct {
+        fn at(s: []const u8) bool {
+            const r = scanProgram(s);
+            return r.at_start and r.sure;
+        }
+        fn sure(s: []const u8) bool {
+            return scanProgram(s).sure;
+        }
+        fn end(s: []const u8) usize {
+            return scanProgram(s).steps_end;
+        }
+    };
     // where a statement starts
-    try t.expect(scanProgram("").at_start);
-    try t.expect(scanProgram("title 'a';  ").at_start);
-    try t.expect(!scanProgram("data a; x = ").at_start);
-    try t.expect(!scanProgram("put \"a;").at_start); // inside a literal
-    try t.expect(!scanProgram("put 'a;").at_start);
-    try t.expect(!scanProgram("put \"a\"\"b;").at_start); // a doubled quote stays inside
-    try t.expect(scanProgram("put \"a\"\"b;\";").at_start);
-    try t.expect(scanProgram("title 'it''s;';").at_start);
-    try t.expect(scanProgram("title 'a\"b;';").at_start); // a double quote inside single quotes
-    try t.expect(!scanProgram("title \"it's;").at_start); // a single quote inside double quotes
-    try t.expect(!scanProgram("x=1 /* ; */").at_start); // a `;` inside a comment
-    try t.expect(scanProgram("x=1; /* don't; */").at_start); // a quote inside a comment
-    try t.expect(!scanProgram("x=1; /* open ;").at_start);
-    try t.expect(scanProgram("* a comment; ").at_start);
-    try t.expect(!scanProgram("* a comment ").at_start);
-    try t.expect(!scanProgram("x = 2 * 3 ").at_start);
-    try t.expect(scanProgram("data a; input id $; datalines;\n\"q\n;\n").at_start);
-    try t.expect(!scanProgram("data a; input id $; datalines;\n\"q\n").at_start);
-    try t.expect(scanProgram("data a; input id $; cards4;\n\"r;\n;;;;\n").at_start);
-    try t.expect(!scanProgram("data a; input id $; cards4;\n\"r;\n").at_start);
+    try t.expect(P.at(""));
+    try t.expect(P.at("title 'a';  "));
+    try t.expect(P.at("title 'a';\r\n\t")); // CR, LF and tab are blanks
+    try t.expect(!P.at("data a; x = "));
+    try t.expect(!P.at("put \"a;")); // inside a literal
+    try t.expect(!P.at("put 'a;"));
+    try t.expect(!P.at("put \"a\"\"b;")); // a doubled quote stays inside
+    try t.expect(P.at("put \"a\"\"b;\";"));
+    try t.expect(P.at("title 'it''s;';"));
+    try t.expect(P.at("title 'a\"b;';")); // a double quote inside single quotes
+    try t.expect(!P.at("title \"it's;")); // a single quote inside double quotes
+    try t.expect(!P.at("x=1 /* ; */")); // a `;` inside a comment
+    try t.expect(P.at("x=1; /* don't; */")); // a quote inside a comment
+    try t.expect(!P.at("x=1; /* open ;"));
+    try t.expect(P.at("* a comment; "));
+    try t.expect(!P.at("* a comment "));
+    try t.expect(!P.at("x = 2 * 3 "));
+    // data lines: they end at the line that starts with `;` (or `;;;;`)
+    try t.expect(P.at("data a; input id $; datalines;\nq\n;\n"));
+    try t.expect(P.at("data a; input id $; datalines;\r\nq\r\n \t;\r\n"));
+    try t.expect(!P.at("data a; input id $; datalines;\nq\n"));
+    try t.expect(!P.at("data a; input id $; datalines;\nq;\n")); // a `;` inside a line ends nothing
+    try t.expect(!P.sure("data a; input id $; datalines;\nq;r\n;\n")); // and SAS may read it otherwise
+    try t.expect(P.sure("data a; input id $; cards4;\nq;r\n;;;;\n"));
+    try t.expect(P.at("data a; input id $; cards4;\nr;\n;;;;\n"));
+    try t.expect(!P.at("data a; input id $; cards4;\nr;;;;\n")); // `;;;;` not at its line's start
+    try t.expect(!P.at("data a; input id $; cards4;\nr\n"));
+    try t.expect(P.at("data a; input id $; datalines4;\nr\n  ;;;;\n"));
+    try t.expect(!P.at("data a; input id $; cards4;\nr\n;\n")); // one `;` ends no 4-form
+    try t.expect(P.at("data a; input id $; lines;\nq\n;\n"));
+    try t.expect(!P.at("data a; input id $; datalines;")); // no line after the statement yet
+    // what the reading cannot vouch for
+    try t.expect(!P.sure("data a; input id $; datalines;\nO'Brien\n;\n"));
+    try t.expect(!P.sure("data a; input id $; datalines;\n\"q\n;\n"));
+    try t.expect(!P.sure("data a; input id $; datalines;\na/*b\n;\n"));
+    try t.expect(!P.sure("data a; input id $; datalines; 'x\nq\n;\n")); // the rest of the opening line
+    try t.expect(!P.sure("data a; input id $; datalines;\nq\n; run;\n")); // text after the closing `;`
+    try t.expect(!P.sure("data a; input id $; cards4;\nq\n;;;; run;\n"));
+    try t.expect(!P.sure("data a; input id $; datalines\n;\nq\n;\n")); // the `;` on a later line
+    try t.expect(!P.sure("data a; input id $; lines4;\nq\n;;;;\n"));
+    try t.expect(P.sure("data a; input id $; datalines;\nq\n;  \r\n"));
+    try t.expect(P.sure("data a; input id $; datalines; \t \nq\n;\n"));
+    try t.expect(P.sure("infile datalines; input id $;")); // not at a statement start
+    try t.expect(!P.at("'a;")); // a literal or a comment open from a statement start
+    try t.expect(!P.at("/* a;"));
+    try t.expect(P.sure("data a; input id $; datalines\t;\nq\n;\n")); // a tab before the `;`
+    try t.expect(P.at("data a; input id $; datalines;\nq\n\t ;\n")); // blanks and tabs before the closing `;`
+    try t.expect(P.at("data a; input id $; cards4;\nq\n \t;;;;\n"));
+    // each data keyword: the data lines are a whole step
+    inline for (.{ "datalines;\nq\n;\n", "cards;\nq\n;\n", "lines;\nq\n;\n", "datalines4;\nq\n;;;;\n", "cards4;\nq\n;;;;\n" }) |d| {
+        const prog = "data a; input id $; " ++ d;
+        try t.expectEqual(prog.len, P.end(prog));
+        try t.expect(P.at(prog));
+    }
+    // a hand-off must end surely where a statement starts
+    try t.expect(handOffSure("data a; x=1; run;\n"));
+    try t.expect(!handOffSure("data a; x = "));
+    try t.expect(!handOffSure("title 'a;"));
+    try t.expect(!handOffSure("data a; input id $; datalines;\n'q\n;\n"));
     // the whole steps: after RUN; or QUIT; or data lines, or where DATA or PROC starts
-    try t.expectEqual(@as(usize, 0), scanProgram("data a; x=1; ").steps_end);
-    try t.expectEqual(@as(usize, 18), scanProgram("data a; x=1; run; data b; ").steps_end);
-    try t.expectEqual(@as(usize, 13), scanProgram("data a; x=1; data b; y=2; ").steps_end);
-    try t.expectEqual(@as(usize, 17), scanProgram("proc print; quit;  title 'x';").steps_end);
-    try t.expectEqual(@as(usize, 0), scanProgram("data a; run=1; data=2; ").steps_end);
-    try t.expectEqual(@as(usize, 0), scanProgram("data a; put 'run;'; ").steps_end);
-    try t.expectEqual(@as(usize, 35), scanProgram("data a; input id $; datalines;\nq\n; data b;").steps_end);
+    try t.expectEqual(@as(usize, 0), P.end("data a; x=1; "));
+    try t.expectEqual(@as(usize, 18), P.end("data a; x=1; run; data b; "));
+    try t.expectEqual(@as(usize, 13), P.end("data a; x=1; data b; y=2; "));
+    try t.expectEqual(@as(usize, 17), P.end("proc print; quit;  title 'x';"));
+    try t.expectEqual(@as(usize, 0), P.end("data a; run=1; data=2; "));
+    try t.expectEqual(@as(usize, 0), P.end("data a; put 'run;'; "));
+    try t.expectEqual(@as(usize, 35), P.end("data a; input id $; datalines;\nq\n;\n%let v="));
+    try t.expectEqual(@as(usize, 38), P.end("data a; input id $; datalines;\r\nq\r\n;\r\nx"));
 }
