@@ -204,6 +204,20 @@ fn failGap(diags: *diag.Diagnostics, line: usize, comptime fmt: []const u8, args
     return diags.fail(error.ParseError, line, fmt, args);
 }
 
+/// The INFILE record forms "INFILE Statement: UNIX" lists: D, F, N, P, S370V,
+/// S370VB, S370VBS and V. INFILE reads F (with LRECL=); the rest but V are
+/// gaps (D-037). V and any other value are refused as before D-037: V
+/// truncates a record longer than LRECL=, which is not implemented.
+/// INFILE LRECL='s upper bound (D-037).
+pub const max_lrecl: usize = 1073741824;
+
+const doc_recfm = [_][]const u8{ "d", "f", "n", "p", "s370v", "s370vb", "s370vbs", "v" };
+
+fn isDocRecfm(v: []const u8) bool {
+    for (doc_recfm) |x| if (std.ascii.eqlIgnoreCase(v, x)) return true;
+    return false;
+}
+
 pub const Parser = struct {
     p: pe.Parser, // the expression parser IS the shared cursor
     char_lens: std.ArrayList(CharLen) = .empty, // `length v $ n;` → truncate assigns to v
@@ -688,6 +702,7 @@ pub const Parser = struct {
         // reads the embedded datalines block — with options (DLM=/DSD/FIRSTOBS=) —
         // instead of an external file (ISS-infiledevice). Otherwise a quoted path.
         var inf = ast.Infile{ .path = undefined };
+        var lrecl_tok: ?pe.Token = null; // the LRECL= value, for RECFM=F's check
         if (self.atKw("datalines") or self.atKw("datalines4") or self.atKw("cards") or self.atKw("cards4")) {
             inf.path = self.p.advance().text;
             inf.inline_data = true;
@@ -714,12 +729,34 @@ pub const Parser = struct {
                 _ = self.p.eat(.eq);
                 if (self.p.check(.number)) inf.firstobs = std.fmt.parseInt(usize, self.p.advance().text, 10) catch 1;
             } else if (self.atKw("lrecl")) {
-                // ponytail: accept-and-ignore — we read full lines, so logical
-                // record length has no runtime effect. Consume the value so it
-                // doesn't hit the fail-loud else (ISS-infilelrecl).
+                // Without RECFM=F, accept-and-ignore: we read full lines, so the
+                // logical record length has no effect (ISS-infilelrecl). With
+                // RECFM=F it is the record length.
                 _ = self.p.advance();
                 _ = self.p.eat(.eq);
-                if (self.p.check(.number)) _ = self.p.advance();
+                if (self.p.check(.number)) {
+                    // A value that is no whole number (80.5, 1e3, 20 digits)
+                    // is ignored, as before, unless RECFM=F needs it (below).
+                    const n = self.p.advance();
+                    inf.lrecl = std.fmt.parseInt(usize, n.text, 10) catch null;
+                    lrecl_tok = n;
+                }
+            } else if (self.atKw("recfm")) {
+                // RECFM=F reads fixed-length records (D-037). The other forms
+                // the UNIX page lists but V are not implemented: gap rc 2
+                // (D-009). V ("Records that are longer than the specified
+                // length are truncated", not implemented) and any other value
+                // keep the refusal every RECFM= had before D-037.
+                const kw = self.p.advance();
+                _ = self.p.eat(.eq);
+                const v = try self.p.expect(.name, "a record format after RECFM=");
+                if (std.ascii.eqlIgnoreCase(v.text, "f")) {
+                    inf.recfm_f = true;
+                } else if (isDocRecfm(v.text) and !std.ascii.eqlIgnoreCase(v.text, "v")) {
+                    return failGap(self.p.diags, kw.line, "INFILE RECFM={s} is not supported", .{v.text});
+                } else {
+                    return self.p.diags.fail(error.ParseError, kw.line, "INFILE option {s} is not supported", .{kw.text});
+                }
             } else if (self.atKw("flowover")) {
                 _ = self.p.advance();
                 inf.overflow = .flowover;
@@ -807,6 +844,21 @@ pub const Parser = struct {
             }
         }
         if (inf.dsd and inf.dlm == null) inf.dlm = ","; // DSD → comma by default
+        if (inf.recfm_f) {
+            const line = self.p.peek().line;
+            if (inf.inline_data)
+                return failGap(self.p.diags, line, "INFILE RECFM=F is not supported for in-line data", .{});
+            // SAS takes its default LRECL; opensas asks for it (gap rc 2).
+            const tok = lrecl_tok orelse
+                return failGap(self.p.diags, line, "INFILE RECFM=F without LRECL= is not supported", .{});
+            const n = inf.lrecl orelse
+                return self.p.diags.fail(error.ParseError, tok.line, "INFILE LRECL={s} is not a record length", .{tok.text});
+            // "INFILE Statement: UNIX": "The maximum length is 1G." Read as
+            // 1,073,741,824 (2 to the 30th); whether SAS's bound is that or
+            // one less is not shown by a page.
+            if (n == 0 or n > max_lrecl)
+                return self.p.diags.fail(error.ParseError, line, "INFILE LRECL= must be between 1 and 1073741824", .{});
+        }
         _ = try self.p.expect(.semicolon, "';' after infile");
         return .{ .infile = inf };
     }
@@ -3995,6 +4047,46 @@ test "infile: OBS=/LINESIZE=/LS= parse; junk fails loud (FEAT-infileobslinesize)
     try testing.expectError(error.ParseError, prog(a, &diags, "infile datalines obs=;"));
     try testing.expectError(error.ParseError, prog(a, &diags, "infile datalines linesize=abc;"));
     try testing.expectError(error.ParseError, prog(a, &diags, "infile datalines wombat;"));
+}
+
+test "infile: RECFM=F with LRECL= parses; other forms are gaps, junk is a user error (D-037)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diags = diag.Diagnostics.init(a);
+
+    const p = try prog(a, &diags, "infile \"f\" recfm=f lrecl=80;\ninfile \"f\" lrecl=5 recfm=F;\ninfile \"f\" lrecl=9;\ninfile \"f\" recfm=f lrecl=1073741824;");
+    try testing.expect(p[0].infile.recfm_f and p[0].infile.lrecl.? == 80);
+    try testing.expect(p[1].infile.recfm_f and p[1].infile.lrecl.? == 5);
+    try testing.expect(!p[2].infile.recfm_f); // LRECL= alone stays inert
+    try testing.expect(p[3].infile.lrecl.? == 1073741824); // the page's 1G
+
+    // every documented form but F and V is a gap, with LRECL= or without
+    var gaps: std.ArrayList([]const u8) = .empty;
+    for (doc_recfm) |form| {
+        if (std.mem.eql(u8, form, "f") or std.mem.eql(u8, form, "v")) continue;
+        try gaps.append(a, try std.fmt.allocPrint(a, "infile \"f\" recfm={s};", .{form}));
+        try gaps.append(a, try std.fmt.allocPrint(a, "infile \"f\" recfm={s} lrecl=5;", .{form}));
+        try gaps.append(a, try std.fmt.allocPrint(a, "infile \"f\" lrecl=5 recfm={s};", .{form}));
+    }
+    try gaps.appendSlice(a, &.{ "infile \"f\" recfm=f;", "infile datalines recfm=f lrecl=5;" });
+    try testing.expectEqual(@as(usize, 8), doc_recfm.len);
+    for (gaps.items) |src| {
+        diag.resetGap();
+        var d = diag.Diagnostics.init(a);
+        try testing.expectError(error.ParseError, prog(a, &d, src));
+        try testing.expectEqual(@as(u8, 2), diag.exitCode(diag.gapHit(), d.hasErrors()));
+    }
+    // without RECFM=F, LRECL= is ignored whatever its value, as before
+    _ = try prog(a, &diags, "infile \"f\" lrecl=80.5;\ninfile \"f\" lrecl=1e3;\ninfile \"f\" lrecl=123456789012345678901;");
+    const user_errors = [_][]const u8{ "infile \"f\" recfm=v;", "infile \"f\" recfm=v lrecl=5;", "infile \"f\" recfm=f lrecl=1073741825;", "infile \"f\" recfm=q;", "infile \"f\" recfm=fb lrecl=5;", "infile \"f\" recfm=u;", "infile \"f\" recfm=f lrecl=0;", "infile \"f\" recfm=f lrecl=abc;", "infile \"f\" recfm=f lrecl=80.5;", "infile \"f\" recfm=f lrecl=123456789012345678901;" };
+    for (user_errors) |src| {
+        diag.resetGap();
+        var d = diag.Diagnostics.init(a);
+        try testing.expectError(error.ParseError, prog(a, &d, src));
+        try testing.expectEqual(@as(u8, 1), diag.exitCode(diag.gapHit(), d.hasErrors()));
+    }
+    diag.resetGap();
 }
 
 test "file: DLM=/DSD options parse; an unknown option fails loud (BUG-fileopts)" {

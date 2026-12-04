@@ -4004,10 +4004,45 @@ pub const Executor = struct {
                 var fr = file.reader(io_, &rbuf);
                 const r = &fr.interface;
                 var list: std.ArrayList([]const u8) = .empty;
+                if (inf.recfm_f) {
+                    // RECFM=F LRECL=n (D-037): records of exactly n bytes,
+                    // taken as they are: a CR or LF is a byte of the record.
+                    // A short last record is not implemented: gap rc 2
+                    // (D-037; SAS's handling of it is not established).
+                    const n = inf.lrecl.?;
+                    while (true) {
+                        // Nothing left: stop before allocating a record, so an
+                        // empty file costs nothing whatever LRECL= says.
+                        _ = r.peekByte() catch |e| switch (e) {
+                            error.EndOfStream => break,
+                            error.ReadFailed => {
+                                self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
+                                return error.ExecError;
+                            },
+                        };
+                        // Allocate by what the file holds, never by LRECL=:
+                        // read the record in pieces of at most 64 KiB.
+                        var rec: std.ArrayList(u8) = .empty;
+                        while (rec.items.len < n) {
+                            const want = @min(n - rec.items.len, 64 * 1024);
+                            try rec.ensureUnusedCapacity(self.arena, want);
+                            const got = r.readSliceShort(rec.unusedCapacitySlice()[0..want]) catch {
+                                self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
+                                return error.ExecError;
+                            };
+                            rec.items.len += got;
+                            if (got < want) break;
+                        }
+                        if (rec.items.len == 0) break;
+                        if (rec.items.len < n)
+                            return failGap(self.diags, "INFILE {s}: a last record of {d} bytes, shorter than LRECL={d}, is not supported with RECFM=F", .{ inf.path, rec.items.len, n });
+                        try list.append(self.arena, rec.items);
+                    }
+                }
                 // Buffer slices are transient → dupe each record into the arena.
                 // null = EOF; "\n" never yields a phantom trailing "" and a blank
                 // final record survives (no pop needed, unlike splitScalar).
-                while (true) {
+                else while (true) {
                     const rec: []const u8 = if (r.takeDelimiter('\n')) |got| blk: {
                         const ln = got orelse break;
                         break :blk try self.arena.dupe(u8, ln);
@@ -13197,6 +13232,55 @@ test "INFILE reads a record of any length whole: just under, at and past the 256
     try t.expectEqual(@as(usize, 1), out.rowCount());
     // list input into the default $8 takes the record's first 8 bytes
     try t.expectEqualStrings(want.items[8][0..8], out.row(0)[out.indexOf("head").?].str);
+}
+
+test "INFILE RECFM=F LRECL=n: records of n bytes as they are, line ends included; a short last record is a gap (D-037)" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    var x = f.exec();
+    const io_ = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/fixed.dat", .{tmp.sub_path});
+    // 3 records of 6 bytes (made-up): LF, CR LF and CR inside, a NUL, blanks,
+    // and the file's closing LF as the last byte of the last record
+    const data = "ab\ncd\r\n\re\x00f   xyz\n";
+    try Io.Dir.cwd().writeFile(io_, .{ .sub_path = path, .data = data });
+    x.io = io_;
+    const got = try x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 6 });
+    try t.expect(!f.diags.hasErrors());
+    try t.expectEqual(@as(usize, 3), got.len);
+    try t.expectEqualSlices(u8, "ab\ncd\r", got[0]);
+    try t.expectEqualSlices(u8, "\n\re\x00f ", got[1]);
+    try t.expectEqualSlices(u8, "  xyz\n", got[2]);
+    // FIRSTOBS=/OBS= still apply to the fixed records
+    const two = try x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 6, .firstobs = 2, .obs = 2 });
+    try t.expectEqual(@as(usize, 1), two.len);
+    try t.expectEqualSlices(u8, got[1], two[0]);
+    // an empty file is no records, and no record buffer is allocated: a
+    // length no allocator can give costs nothing
+    const empty = try std.fmt.allocPrint(f.a(), ".zig-cache/tmp/{s}/empty.dat", .{tmp.sub_path});
+    try Io.Dir.cwd().writeFile(io_, .{ .sub_path = empty, .data = "" });
+    try t.expectEqual(@as(usize, 0), (try x.readInfileLines(.{ .path = empty, .recfm_f = true, .lrecl = std.math.maxInt(usize) >> 1 })).len);
+    try t.expect(!f.diags.hasErrors());
+    // the largest LRECL= on a small file allocates by the file, not by
+    // LRECL=: one short record, a gap
+    diag.resetGap();
+    try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = @import("parser.zig").max_lrecl }));
+    try t.expect(diag.gapHit());
+    diag.resetGap();
+    // a length no allocator can give, on the same file: still the gap, so
+    // nothing was allocated by it
+    try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = std.math.maxInt(usize) >> 1 }));
+    try t.expect(diag.gapHit());
+    diag.resetGap();
+    // 18 bytes in records of 4 end with a short one: a gap (rc 2), no record
+    diag.resetGap();
+    try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 4 }));
+    try t.expect(f.diags.hasErrors());
+    try t.expect(diag.gapHit());
+    diag.resetGap();
 }
 
 test "MERGE with a BY variable absent from one source fails loud, emits nothing (BUG-mergebymissing)" {

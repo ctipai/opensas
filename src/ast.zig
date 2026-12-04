@@ -242,6 +242,10 @@ pub const Infile = struct {
     end_var: ?[]const u8 = null, // END=name → temp var, 1 when the current read consumes the last record (FEAT-infileend)
     obs: ?usize = null, // OBS=n → last record number read (absolute, 1-based; FEAT-infileobslinesize)
     linesize: ?usize = null, // LINESIZE=/LS=n → truncate each record to n columns (FEAT-infileobslinesize)
+    // RECFM=F with LRECL=n: the file is records of exactly n bytes, read as
+    // they are (a CR or LF is a byte of the record, never a record end; D-037).
+    lrecl: ?usize = null,
+    recfm_f: bool = false,
 };
 
 /// `file "path" [dlm=x] [dsd];` — external text output destination for `put`.

@@ -203,19 +203,7 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
             broke_blank = true;
             break;
         }
-        const cells = try a.alloc(Value, nvars);
-        var col: usize = 0;
-        for (vars, 0..) |v, i| {
-            const field = rec[col .. col + v.len];
-            cells[i] = if (v.is_char) .{ .str = try a.dupe(u8, trimTrail(field)) } else blk: {
-                // short numerics drop low-order mantissa bytes: zero-fill to 8
-                var f8 = [_]u8{0} ** 8;
-                @memcpy(f8[0..field.len], field);
-                break :blk ibmToValue(&f8);
-            };
-            col += v.len;
-        }
-        try ds.rows.append(a, cells);
+        try ds.rows.append(a, try decodeRecord(a, vars, rec));
         nread += 1;
     }
     // A stated count the bytes cannot hold is a truncated file. (A count that
@@ -224,6 +212,29 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
     if (nobs) |n| {
         if (nread != n) return error.NotXport;
         return ds;
+    }
+    // D-037: the one change to this reader. A member whose columns are all
+    // text, with no stated count, which holds a record with a value after
+    // the all-blank record the scan stopped at: the blank records before its
+    // last record with a value are data, so every record up to that one is
+    // read. A writer pads the section to whole 80-byte blocks: bytes after
+    // the last block may only be blanks, NULs, CRs and LFs (a record ending
+    // there ends in them), and the section may hold no header of a
+    // later member: otherwise the member reads as before. A record holding
+    // only blanks, NULs, CRs and LFs is no value. Every other file reads
+    // exactly as before.
+    if (broke_blank and nobs == null) extend: {
+        for (vars) |v| if (!v.is_char) break :extend;
+        const blocks_end = p + (obs_end - p) / 80 * 80;
+        if (hasValue(bytes[blocks_end..obs_end])) break :extend;
+        if (std.mem.indexOf(u8, bytes[p..obs_end], "HEADER RECORD*******") != null) break :extend;
+        var last: ?usize = null;
+        var r = o;
+        while (r + obs_len <= obs_end) : (r += obs_len) {
+            if (hasValue(bytes[r .. r + obs_len])) last = r;
+        }
+        const l = last orelse break :extend;
+        while (o <= l) : (o += obs_len) try ds.rows.append(a, try decodeRecord(a, vars, bytes[o .. o + obs_len]));
     }
     // GAP-xportio-low F13: a non-blank tail after the last full observation
     // is a TRUNCATED/damaged file — v5 carries no observation count, so a cut
@@ -237,6 +248,30 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
     if (!broke_blank and o < obs_end and !allBlank(bytes[o..obs_end]))
         return error.NotXport;
     return ds;
+}
+
+/// One observation's cells from its record.
+fn decodeRecord(a: std.mem.Allocator, vars: []const Var, rec: []const u8) Error![]Value {
+    const cells = try a.alloc(Value, vars.len);
+    var col: usize = 0;
+    for (vars, 0..) |v, i| {
+        const field = rec[col .. col + v.len];
+        cells[i] = if (v.is_char) .{ .str = try a.dupe(u8, trimTrail(field)) } else blk: {
+            // short numerics drop low-order mantissa bytes: zero-fill to 8
+            var f8 = [_]u8{0} ** 8;
+            @memcpy(f8[0..field.len], field);
+            break :blk ibmToValue(&f8);
+        };
+        col += v.len;
+    }
+    return cells;
+}
+
+/// D-037: whether a record holds a value: a byte other than a blank, a NUL
+/// (allBlank's padding), a CR or a LF (line ends a text-mode transfer adds).
+fn hasValue(rec: []const u8) bool {
+    for (rec) |c| if (c != ' ' and c != 0 and c != '\r' and c != '\n') return true;
+    return false;
 }
 
 /// Whether the 80-byte record at `p` is the section header `kind` (8 chars,
@@ -957,6 +992,180 @@ test "XPORT v8 read: LABELV9 restores a long name, a label over 40 and long form
     // falls back to the v5 scan and still returns both rows.
     try t.expectEqual(@as(usize, 2), back.rows.items.len);
     try t.expectEqual(@as(f64, 3.5), back.rows.items[0][0].num);
+}
+
+/// A text-only member (a $4, b $6: 10-byte records) whose rows are `pat`,
+/// one letter a row: 'x' a row with values, '_' an all-blank row.
+fn textOnly(a: std.mem.Allocator, pat: []const u8) !Dataset {
+    var ds = Dataset.init(a, "txt");
+    _ = try ds.addColumn("a", .char);
+    _ = try ds.addColumn("b", .char);
+    ds.setLen("a", 4);
+    ds.setLen("b", 6);
+    for (pat, 0..) |c, i| {
+        const v = if (c == 'x') try std.fmt.allocPrint(a, "r{d}", .{i + 1}) else "";
+        try ds.appendRow(&.{ .{ .str = v }, .{ .str = v } });
+    }
+    return ds;
+}
+
+fn rowNames(a: std.mem.Allocator, ds: *const Dataset) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (ds.rows.items) |r| try out.appendSlice(a, if (r[0].str.len == 0) "_," else try std.fmt.allocPrint(a, "{s},", .{r[0].str}));
+    return out.items;
+}
+
+test "XPORT read (D-037): a text-only member keeps its blank records at the start and in the middle" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "_xx", "_,r2,r3," },
+        .{ "x_x", "r1,_,r3," },
+        .{ "x___x", "r1,_,_,_,r5," },
+        .{ "_" ** 9 ++ "x", "_," ** 9 ++ "r10," },
+    };
+    for (cases) |c| {
+        var ds = try textOnly(a, c[0]);
+        const v5 = try write(a, &ds);
+        try t.expectEqualStrings(c[1], try rowNames(a, try read(a, v5, "txt")));
+        // v8 with a zero OBSV8 count reads by the same rule
+        try t.expectEqualStrings(c[1], try rowNames(a, try read(a, try asV8(a, v5, ""), "txt")));
+    }
+}
+
+test "XPORT read (D-037): every closing all-blank record is dropped, as before D-037" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 2 rows then 1 blank: 30 bytes in an 80-byte section, the blank is padding
+    var d1 = try textOnly(a, "xx_");
+    try t.expectEqualStrings("r1,r2,", try rowNames(a, try read(a, try write(a, &d1), "txt")));
+    // 2 rows then 22 blank (240 bytes, past the last 80): all 22 dropped
+    var d2 = try textOnly(a, "xx" ++ "_" ** 22);
+    const back = try read(a, try write(a, &d2), "txt");
+    try t.expectEqualStrings("r1,r2,", try rowNames(a, back));
+    // a blank in the middle stays, the closing ones go
+    var d3 = try textOnly(a, "x_x" ++ "_" ** 12);
+    try t.expectEqualStrings("r1,_,r3,", try rowNames(a, try read(a, try write(a, &d3), "txt")));
+    // a closing blank record over 80 bytes long is dropped too
+    var ds = Dataset.init(a, "wide");
+    _ = try ds.addColumn("c", .char);
+    ds.setLen("c", 100);
+    try ds.appendRow(&.{.{ .str = "v" }});
+    try ds.appendRow(&.{.{ .str = "" }});
+    try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &ds), "wide")).rows.items.len);
+    // an all-blank member reads no record
+    var d4 = try textOnly(a, "_" ** 5);
+    try t.expectEqual(@as(usize, 0), (try read(a, try write(a, &d4), "txt")).rows.items.len);
+}
+
+test "XPORT read (D-037): a member with a numeric column still stops at its first all-blank record" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = Dataset.init(a, "mix");
+    _ = try ds.addColumn("n", .num);
+    _ = try ds.addColumn("c", .char);
+    try ds.appendRow(&.{ .{ .num = 1 }, .{ .str = "a" } });
+    try ds.appendRow(&.{ .{ .num = 0 }, .{ .str = "" } }); // all-zero bytes, then blanks
+    try ds.appendRow(&.{ .{ .num = 3 }, .{ .str = "c" } });
+    try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &ds), "mix")).rows.items.len);
+}
+
+test "XPORT read (D-037): padding and short records: 79 bytes of padding, and a record length that does not divide the section" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // one 1-byte record, then exactly 79 bytes of padding: 1 record, not 2
+    var one = Dataset.init(a, "one");
+    _ = try one.addColumn("c", .char);
+    one.setLen("c", 1);
+    try one.appendRow(&.{.{ .str = "x" }});
+    try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &one), "one")).rows.items.len);
+    // 27 records of 3 bytes (81) in a 160-byte section, all but the first
+    // blank: 1 record (the closing blanks and the padding are dropped)
+    var odd = Dataset.init(a, "odd");
+    _ = try odd.addColumn("c", .char);
+    odd.setLen("c", 3);
+    try odd.appendRow(&.{.{ .str = "abc" }});
+    for (0..26) |_| try odd.appendRow(&.{.{ .str = "" }});
+    try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &odd), "odd")).rows.items.len);
+    // 26 blank records of 3 bytes then one with a value: all 27 are read
+    var odd2 = Dataset.init(a, "odd");
+    _ = try odd2.addColumn("c", .char);
+    odd2.setLen("c", 3);
+    for (0..26) |_| try odd2.appendRow(&.{.{ .str = "" }});
+    try odd2.appendRow(&.{.{ .str = "abc" }});
+    try t.expectEqual(@as(usize, 27), (try read(a, try write(a, &odd2), "odd")).rows.items.len);
+}
+
+test "XPORT v8 read (D-037): a stated count keeps a text-only member's closing blank records" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = try textOnly(a, "xx" ++ "_" ** 22); // 24 records, 240 bytes
+    const v8 = try asV8(a, try write(a, &ds), "");
+    const obs_hdr = std.mem.indexOf(u8, v8, "HEADER RECORD*******OBSV8   ").?;
+    @memcpy(v8[obs_hdr + 48 .. obs_hdr + 80], "             24                 ");
+    try t.expectEqualStrings("r1,r2," ++ "_," ** 22, try rowNames(a, try read(a, v8, "txt")));
+}
+
+test "XPORT read (D-037): bytes after a member read as before D-037; a member of the one class reads its records" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { pat: []const u8, tail: []const u8, want: ?[]const u8 };
+    const crlf_run = ("\r\n" ++ " " ** 6) ** 12; // 96 bytes of line ends and blanks
+    const cases = [_]Case{
+        // not the class: as before (the padding record ends the member)
+        .{ .pat = "xx", .tail = "\n", .want = "r1,r2," },
+        .{ .pat = "xx", .tail = "\r\n", .want = "r1,r2," },
+        .{ .pat = "xx", .tail = "\x00", .want = "r1,r2," },
+        .{ .pat = "xx", .tail = "z", .want = "r1,r2," },
+        .{ .pat = "xx", .tail = crlf_run, .want = "r1,r2," },
+        // data filling its 80-byte blocks, then a line end: NotXport, as before
+        .{ .pat = "xxxxxxxx", .tail = "\n", .want = null },
+        .{ .pat = "xxxxxxxx", .tail = "\r\n", .want = null },
+        // the class: every record to the last with a value, whatever blanks,
+        // NULs, CRs or LFs follow
+        .{ .pat = "x_x", .tail = "", .want = "r1,_,r3," },
+        .{ .pat = "x_x", .tail = "\n", .want = "r1,_,r3," },
+        .{ .pat = "x_x", .tail = "\x00", .want = "r1,_,r3," },
+        .{ .pat = "x_x", .tail = crlf_run, .want = "r1,_,r3," },
+        // the class, followed by a byte with a value not in whole blocks: as before
+        .{ .pat = "x_x", .tail = "z", .want = "r1," },
+    };
+    for (cases) |c| {
+        var ds = try textOnly(a, c.pat);
+        const bytes = try std.fmt.allocPrint(a, "{s}{s}", .{ try write(a, &ds), c.tail });
+        if (c.want) |w| {
+            try t.expectEqualStrings(w, try rowNames(a, try read(a, bytes, "txt")));
+        } else try t.expectError(error.NotXport, read(a, bytes, "txt"));
+    }
+    // an unpadded member of the class followed by another member: as before
+    // (the misaligned header is not a boundary; the scan stops at the blank)
+    var one = try textOnly(a, "x_x");
+    const f1 = try write(a, &one);
+    const data_at = std.mem.indexOf(u8, f1, "HEADER RECORD*******OBS     ").? + 80;
+    var two = try textOnly(a, "xx");
+    const f2 = try write(a, &two);
+    const joined = try std.fmt.allocPrint(a, "{s}{s}", .{ f1[0 .. data_at + 30], f2[240..] });
+    try t.expectEqualStrings("r1,", try rowNames(a, try read(a, joined, "txt")));
+    // a member with a numeric column is read as before D-037
+    var num = Dataset.init(a, "num");
+    _ = try num.addColumn("n", .num);
+    try num.appendRow(&.{.{ .num = 1 }});
+    try num.appendRow(&.{.{ .num = 2 }});
+    try t.expectEqual(@as(usize, 2), (try read(a, try std.fmt.allocPrint(a, "{s}\n", .{try write(a, &num)}), "num")).rows.items.len);
+    const num80 = try std.fmt.allocPrint(a, "{s}{s}", .{ try write(a, &num), " " ** 80 });
+    try t.expectEqual(@as(usize, 2), (try read(a, num80, "num")).rows.items.len);
 }
 
 test "XPORT v8 read: a stated OBSV8 count is exact, and a short file is LOUD" {

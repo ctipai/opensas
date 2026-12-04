@@ -454,7 +454,10 @@ pub fn analyze(a: A, d: Design, y: []const f64) !Result {
         ss_a = ss_bu - (set_sq / (pf * kf) - grp_sq / (pf * kf * kf));
     }
     const ss_intra = ss_total - ss_rep - ss_trt - ss_blk;
-    var res: Result = undefined;
+    // The fields with a default take it (undefined left `unverified` and
+    // `partial` as whatever the stack held: a release build raised the
+    // rectangular gap on a square lattice). The rest are set below.
+    var res: Result = .{ .k = undefined, .df = undefined, .ss = undefined, .ms = undefined, .var_same = undefined, .lsd01 = undefined, .lsd05 = undefined, .efficiency = undefined, .means = undefined, .adjusted = undefined };
     res.k = k;
     res.p = np;
     const df_blk = r * (k - 1);
@@ -552,7 +555,10 @@ fn analyzePartial(a: A, d: Design, y: []const f64) !Result {
     const df_rep = m - 1;
     const df_blk = m * (k - 1);
     const df_e = n - 1 - df_rep - df_blk - (nt - 1);
-    var res: Result = undefined;
+    // The fields with a default take it (undefined left `unverified` and
+    // `partial` as whatever the stack held: a release build raised the
+    // rectangular gap on a square lattice). The rest are set below.
+    var res: Result = .{ .k = undefined, .df = undefined, .ss = undefined, .ms = undefined, .var_same = undefined, .lsd01 = undefined, .lsd05 = undefined, .efficiency = undefined, .means = undefined, .adjusted = undefined };
     res.k = k;
     res.p = 1;
     res.df_a = 0;
@@ -611,7 +617,10 @@ fn analyzeRect(a: A, d: Design, y: []const f64) !Result {
     const ntf: f64 = @floatFromInt(nt);
     const n = y.len;
     const nf: f64 = @floatFromInt(n);
-    var res: Result = undefined;
+    // The fields with a default take it (undefined left `unverified` and
+    // `partial` as whatever the stack held: a release build raised the
+    // rectangular gap on a square lattice). The rest are set below.
+    var res: Result = .{ .k = undefined, .df = undefined, .ss = undefined, .ms = undefined, .var_same = undefined, .lsd01 = undefined, .lsd05 = undefined, .efficiency = undefined, .means = undefined, .adjusted = undefined };
     res.k = k;
     res.p = 1;
     res.df_a = 0;
