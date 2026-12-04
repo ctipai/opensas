@@ -9,6 +9,6 @@ libname out xport "pair.xpt";
 proc copy in=work out=out; select pair; run;
 proc datasets lib=work kill nolist; quit;
 data _null_; put "before"; run;
-%put %xpt2loc(filespec='pair.xpt');
+%put x%xpt2loc(filespec='pair.xpt')y;
 %put after;
 data _null_; put "pair=%sysfunc(exist(work.pair))"; run;
