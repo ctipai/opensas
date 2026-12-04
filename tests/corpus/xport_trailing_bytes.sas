@@ -5,8 +5,10 @@
    records (which read 81 records, the last holding the LF), and a LF after a
    member with a numeric column (which read silently or failed depending on
    its padding). Each is an ERROR naming the file and the length, never a
-   row count read from those bytes: no step prints.
+   row count read from those bytes: no step prints. NOSYNTAXCHECK runs every
+   step after the first ERROR, so each file is checked on its own.
    expect-rc: 1 */
+options nosyntaxcheck;
 libname a xport "tests/corpus/includes/xpt_text_lf.xpt";
 libname b xport "tests/corpus/includes/xpt_text_crlf.xpt";
 libname c xport "tests/corpus/includes/xpt_text1_lf.xpt";
