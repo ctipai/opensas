@@ -195,8 +195,9 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
     // that many. Without one, a member with a numeric column stops at its
     // first all-blank record (an all-zero numeric is all-zero bytes, so it
     // cannot be told from padding: unchanged). A member whose columns are all
-    // text reads every record, blank ones included, and drops only the
-    // closing blank records that the padding could hold (D-037).
+    // text reads every record, blank ones included, up to its last record
+    // that is not all blank: its closing all-blank records are dropped, as
+    // the reader before D-037 dropped them (D-037).
     const text_only = for (vars) |v| {
         if (!v.is_char) break false;
     } else true;
@@ -253,19 +254,18 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
     // with padding in v5 (ponytail ceiling, pre-existing).
     if (!broke_blank and o < sect_end and !allBlank(bytes[o..sect_end]))
         return error.NotXport;
-    if (text_only) dropPadding(ds, bytes[p..sect_end], obs_len);
+    if (text_only) dropClosingBlank(ds, bytes[p..sect_end], obs_len);
     return ds;
 }
 
-/// D-037: TS-140 pads the last data record with fewer than 80 blanks, so a
-/// member's data is longer than its section less 80 bytes. Records that start
-/// before that point hold data, blank or not; only closing all-blank records
-/// past it can be padding, and those are dropped (a real blank record there
-/// cannot be told from padding).
-fn dropPadding(ds: *Dataset, sect: []const u8, obs_len: usize) void {
-    const min_rows = if (sect.len >= 80) (sect.len - 80) / obs_len + 1 else 0;
+/// D-037: a text-only member's closing all-blank records are dropped, all of
+/// them, as the reader before D-037 dropped them (it ended the member at its
+/// first all-blank record). What SAS's reader does with them is not
+/// established: TS-140's padding sentence says what a writer pads, not what a
+/// reader keeps. Blank records before the last non-blank one are data.
+fn dropClosingBlank(ds: *Dataset, sect: []const u8, obs_len: usize) void {
     var n = ds.rows.items.len;
-    while (n > min_rows and allBlank(sect[(n - 1) * obs_len ..][0..obs_len])) n -= 1;
+    while (n > 0 and allBlank(sect[(n - 1) * obs_len ..][0..obs_len])) n -= 1;
     ds.rows.shrinkRetainingCapacity(n);
 }
 
@@ -1030,7 +1030,7 @@ test "XPORT read (D-037): a text-only member keeps its blank records at the star
     }
 }
 
-test "XPORT read (D-037): only closing blank records the padding could hold are dropped" {
+test "XPORT read (D-037): every closing all-blank record is dropped, as before D-037" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1038,18 +1038,23 @@ test "XPORT read (D-037): only closing blank records the padding could hold are 
     // 2 rows then 1 blank: 30 bytes in an 80-byte section, the blank is padding
     var d1 = try textOnly(a, "xx_");
     try t.expectEqualStrings("r1,r2,", try rowNames(a, try read(a, try write(a, &d1), "txt")));
-    // 2 rows then 22 blank: 240 bytes. Data longer than 240 - 80 holds at
-    // least 17 records, so rows 3..17 are data and only 18..24 can be padding.
+    // 2 rows then 22 blank (240 bytes, past the last 80): all 22 dropped
     var d2 = try textOnly(a, "xx" ++ "_" ** 22);
     const back = try read(a, try write(a, &d2), "txt");
-    try t.expectEqualStrings("r1,r2," ++ "_," ** 15, try rowNames(a, back));
-    // a blank record over 80 bytes long can never be padding
+    try t.expectEqualStrings("r1,r2,", try rowNames(a, back));
+    // a blank in the middle stays, the closing ones go
+    var d3 = try textOnly(a, "x_x" ++ "_" ** 12);
+    try t.expectEqualStrings("r1,_,r3,", try rowNames(a, try read(a, try write(a, &d3), "txt")));
+    // a closing blank record over 80 bytes long is dropped too
     var ds = Dataset.init(a, "wide");
     _ = try ds.addColumn("c", .char);
     ds.setLen("c", 100);
     try ds.appendRow(&.{.{ .str = "v" }});
     try ds.appendRow(&.{.{ .str = "" }});
-    try t.expectEqual(@as(usize, 2), (try read(a, try write(a, &ds), "wide")).rows.items.len);
+    try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &ds), "wide")).rows.items.len);
+    // an all-blank member reads no record
+    var d4 = try textOnly(a, "_" ** 5);
+    try t.expectEqual(@as(usize, 0), (try read(a, try write(a, &d4), "txt")).rows.items.len);
 }
 
 test "XPORT read (D-037): a member with a numeric column still stops at its first all-blank record" {
@@ -1066,7 +1071,7 @@ test "XPORT read (D-037): a member with a numeric column still stops at its firs
     try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &ds), "mix")).rows.items.len);
 }
 
-test "XPORT read (D-037): the padding bound is exact: 79 bytes of padding, and a record length that does not divide the section" {
+test "XPORT read (D-037): padding and short records: 79 bytes of padding, and a record length that does not divide the section" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1077,14 +1082,21 @@ test "XPORT read (D-037): the padding bound is exact: 79 bytes of padding, and a
     one.setLen("c", 1);
     try one.appendRow(&.{.{ .str = "x" }});
     try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &one), "one")).rows.items.len);
-    // 27 records of 3 bytes (81) in a 160-byte section: (160 - 80) / 3 is
-    // 26.7, so at least 27 records are data, and 27 are read (not 28)
+    // 27 records of 3 bytes (81) in a 160-byte section, all but the first
+    // blank: 1 record (the closing blanks and the padding are dropped)
     var odd = Dataset.init(a, "odd");
     _ = try odd.addColumn("c", .char);
     odd.setLen("c", 3);
     try odd.appendRow(&.{.{ .str = "abc" }});
     for (0..26) |_| try odd.appendRow(&.{.{ .str = "" }});
-    try t.expectEqual(@as(usize, 27), (try read(a, try write(a, &odd), "odd")).rows.items.len);
+    try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &odd), "odd")).rows.items.len);
+    // 26 blank records of 3 bytes then one with a value: all 27 are read
+    var odd2 = Dataset.init(a, "odd");
+    _ = try odd2.addColumn("c", .char);
+    odd2.setLen("c", 3);
+    for (0..26) |_| try odd2.appendRow(&.{.{ .str = "" }});
+    try odd2.appendRow(&.{.{ .str = "abc" }});
+    try t.expectEqual(@as(usize, 27), (try read(a, try write(a, &odd2), "odd")).rows.items.len);
 }
 
 test "XPORT v8 read (D-037): a stated count keeps a text-only member's closing blank records" {
@@ -1128,13 +1140,12 @@ test "XPORT read (D-037): line ends after a text-only member are left out, other
     // a member with a numeric column is read as before D-037: its padding
     // block ends it at the first all-blank record, so a LF after it is not read
     try t.expectEqual(@as(usize, 2), (try read(a, try std.fmt.allocPrint(a, "{s}\n", .{try write(a, &num)}), "num")).rows.items.len);
-    // A whole extra block of 80 blanks cannot be told from blank records:
-    // a member with a numeric column is unchanged (it ends at the first
-    // all-blank record), a text-only member reads it as blank records.
+    // A whole extra block of 80 blanks after the data: both member kinds
+    // read only their records (the closing blank records are dropped).
     const num80 = try std.fmt.allocPrint(a, "{s}{s}", .{ try write(a, &num), " " ** 80 });
     try t.expectEqual(@as(usize, 2), (try read(a, num80, "num")).rows.items.len);
     const txt80 = try std.fmt.allocPrint(a, "{s}{s}", .{ try write(a, &txt), " " ** 80 });
-    try t.expectEqualStrings("r1,r2," ++ "_," ** 7, try rowNames(a, try read(a, txt80, "txt")));
+    try t.expectEqualStrings("r1,r2,", try rowNames(a, try read(a, txt80, "txt")));
 }
 
 test "XPORT v8 read: a stated OBSV8 count is exact, and a short file is LOUD" {

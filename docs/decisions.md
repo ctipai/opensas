@@ -574,20 +574,17 @@ header or function comment), with its guard and its check.
          opensas did before, or, where that was a silent wrong value, the
          smallest behaviour, and says so.
   Rule:  the XPORT reader reads every record of a member whose columns are
-         all text, all-blank ones included, up to the member's end. Evidence:
-         TS-140, "9. Data records": "There is ASCII blank padding at the end
-         of the last record if necessary. There is no special trailing
-         record." (the version 8 layout note says the same), so a blank record
-         is data, and the padding is at most 79 bytes: with a data section of
-         L bytes and records of r bytes the member holds at least
-         floor((L - 80) / r) + 1 records. The reader keeps that many and drops
-         only the closing all-blank records past them, which cannot be told
-         from padding (with r of 80 or more none can be). A version 8 member
-         with a positive OBSV8 count reads exactly that many, as the fork's
-         version 8 reader did before (the drop does not undo it). A member
-         with a numeric column still ends at its first all-blank record (an
-         all-zero numeric is all-zero bytes). PROC CONTENTS and NOBS= count
-         what is read.
+         all text, all-blank ones included, up to its last record that is not
+         all blank. Evidence: TS-140, "9. Data records": "There is ASCII blank
+         padding at the end of the last record if necessary. There is no
+         special trailing record." (the version 8 layout note says the same):
+         a blank record before a record with a value is data, and a reader
+         that drops it gives a silent wrong value. A version 8 member with a
+         positive OBSV8 count reads exactly that many, closing blank records
+         included, as the fork's version 8 reader did before. A member with a
+         numeric column still ends at its first all-blank record (an all-zero
+         numeric is all-zero bytes). PROC CONTENTS and NOBS= count what is
+         read.
          INFILE RECFM=F with LRECL=n reads records of exactly n bytes with no
          line-end handling: a LF, a CR or a CR LF is a byte of the record.
          Evidence: "INFILE Statement: UNIX", RECFM=: "F: fixed format. That
@@ -598,6 +595,14 @@ header or function comment), with its guard and its check.
          files into SAS data sets" gives "The LRECL= value can range from 1
          to 1,073,741,823 (1 gigabyte) on Windows and UNIX."
   Except: smallest behaviours, SAS behaviour not established:
+         - A text-only member with no count drops every closing all-blank
+           record, at any record length, as the reader before this entry
+           dropped them (it ended the member at its first all-blank record).
+           TS-140's padding sentence says what a writer pads, not what SAS's
+           reader keeps, so a closing blank record that is data is lost, as
+           before. The old reader cannot tell a closing blank record from a
+           middle one without looking past it; this keeps exactly the old
+           result for the closing ones and reads the middle ones.
          - Bytes after a text-only member's last whole 80-byte record (no
            count) that are blanks, CR or LF are left out, so a LF or CR LF a
            text-mode transfer adds reads the rows the reader read before this
@@ -615,21 +620,15 @@ header or function comment), with its guard and its check.
            LRECL= that is no whole number under RECFM=F is a user error, as
            RECFM= was. Without RECFM=F, LRECL= stays ignored whatever its
            value. FILENAME RECFM= is unchanged.
-         Known limits: a whole extra block of 80 blanks after a member's data
-         cannot be told from blank records: a text-only member reads it as
-         blank records (a member with a numeric column ends before it). A text
-         value that holds "HEADER RECORD*******" at an 80-byte boundary still
-         ends the member there.
+         Known limit: a text value that holds "HEADER RECORD*******" at an
+         80-byte boundary still ends the member there.
   Why:   ending the member at its first blank record lost every record after
          it at exit 0: a silent wrong value. SAS 9.4 was not available to run.
-         pyreadstat differs on closing all-blank records of a text-only
-         member. 1.3.6 (the version ctip's backend/uv.lock pins) drops all of
-         them, at any record length and also when a version 8 header states
-         the count. 1.3.8 reads a stated count exactly, keeps them all when r
-         is 80 or more, and drops all of them when r is under 80. Where such
-         records reach past the member's last 79 bytes, this reader keeps more
-         records than pyreadstat. Both versions also read a trailing LF after
-         1-byte records as an 81st record, which this reader leaves out.
+         pyreadstat 1.3.6 (the version ctip's backend/uv.lock pins) also drops
+         every closing all-blank record with no count; 1.3.8 drops them when
+         records are under 80 bytes and keeps them at 80 or more. Both read a
+         trailing LF after 1-byte records as an 81st record, which this reader
+         leaves out.
   Check: tests/corpus/xport_text_only_blank_records.sas,
          xport_v8_text_only_blank_records.sas,
          xport_v8_text_count_blank_records.sas, xport_trailing_bytes.sas,

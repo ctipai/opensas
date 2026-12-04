@@ -1,2 +1,2 @@
 numeric k=2
-text-only k=9
+text-only k=2
