@@ -784,13 +784,16 @@ header or function comment), with its guard and its check.
            in open code or in a macro's text (a macro called from there, a
            %THEN or %ELSE branch, a %DO body, an %INCLUDE file). That a
            statement starts is read forward over the whole program text from
-           its start, as it reaches the interpreter: a `;` inside a quoted
+           its start, as the macro layer emits it, with its macro quoting
+           still masked (a known gap: a quoted blank, `;`, `/` or `*` is an
+           ordinary byte to this reading, but not to the interpreter, which
+           gets the text unmasked): a `;` inside a quoted
            literal (either quote; a doubled quote reads as the literal closed
            and opened again, which ends where it ends), a `/* */` comment or
            data lines ends no statement. Data lines are read as the
            interpreter reads them: after DATALINES;, CARDS; or LINES; they end
-           at the line whose first character other than a blank, a tab or a
-           carriage return is `;`, and after DATALINES4; or CARDS4; at the
+           at the line whose first character other than a blank or a tab is
+           `;`, and after DATALINES4; or CARDS4; at the
            line that starts so with `;;;;`. A `* ...;` comment statement ends
            at its first `;`; it "cannot contain internal semicolons or
            unmatched quotation marks" (SAS 9.2 Language Reference:
@@ -866,7 +869,7 @@ header or function comment), with its guard and its check.
          %LOC2XPT is not added: the fork writes version 5 only.
   Check: tests/corpus/xport_v8_engine_rejects.sas, xpt2loc_members.sas,
          xpt2loc_count.sas, xpt2loc_errors.sas, xpt2loc_direct.sas, the
-         xpt2loc_direct_crlf.sas, the sixty-two xpt2loc_gap_*.sas (one per
+         xpt2loc_direct_crlf.sas, the sixty-one xpt2loc_gap_*.sas (one per
          refused place, with xpt2loc_gap_whole_steps.sas,
          xpt2loc_gap_callexec_whole_step.sas and
          xpt2loc_gap_datalines_whole_step.sas for the whole steps that still
