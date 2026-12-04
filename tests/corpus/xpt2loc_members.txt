@@ -1,0 +1,25 @@
+beta=1 alpha=0
+name=beta one
+name=beta two
+name=beta 3
+alpha=1 nosuch=0
+                          The CONTENTS Procedure
+
+Data Set Name  alpha
+Label          First member
+Observations   2
+Variables      2
+
+              Alphabetic List of Variables and Attributes
+
+#  Variable  Type  Len  Format  Informat  Label
+1  id        Char    3
+2  x         Num     8
+id=a01 x=1.5
+id=a02 x=.
+into keep: work.alpha=0 work.beta=0
+id=a01 name= 
+id=a02 name= 
+id=  name=beta one
+id=  name=beta two
+id=  name=beta 3

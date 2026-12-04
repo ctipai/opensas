@@ -579,9 +579,8 @@ header or function comment), with its guard and its check.
          padding at the end of the last record if necessary. There is no
          special trailing record." (the version 8 layout note says the same):
          a blank record before a record with a value is data, and a reader
-         that drops it gives a silent wrong value. A version 8 member with a
-         positive OBSV8 count reads exactly that many, closing blank records
-         included, as the fork's version 8 reader did before. A member with a
+         that drops it gives a silent wrong value. (A version 8 file is read
+         by %XPT2LOC only, by the macro's own count: D-038.) A member with a
          numeric column still ends at its first all-blank record (an all-zero
          numeric is all-zero bytes). PROC CONTENTS and NOBS= count what is
          read.
@@ -636,3 +635,70 @@ header or function comment), with its guard and its check.
          infile_recfm_f_short.sas, infile_recfm_gap.sas,
          infile_recfm_f_no_lrecl.sas; the D-037 unit tests in src/xport.zig,
          src/parser.zig and src/exec.zig.
+- D-038 The XPORT engine reads version 5 only; %XPT2LOC reads version 5 and 8.
+  [area: io] [files: src/xport.zig, src/macro.zig, src/main.zig, src/io.zig, src/dsfns.zig]
+  Basis: the owner's rule of 2026-12-04: opensas changes only where it very
+         likely has a bug and the fix is SAS behaviour, or where it lacks a
+         documented SAS function or option; where the documentation is silent,
+         the smallest behaviour, named. The fork's version 8 read through the
+         XPORT engine was definitely not SAS behaviour, and %XPT2LOC is a SAS
+         autocall macro opensas lacked.
+  Rule:  LIBNAME ... XPORT and every path through the engine (SET, MERGE,
+         PROC CONTENTS, PROC COPY, OPEN, EXIST, a directory library's .xpt
+         member) reject a file whose first header is LIBV8: nothing is read,
+         nothing is written. Evidence: "Record Layout for a SAS Version 8 or 9
+         Data Set in SAS Transport Format", "Differences between Version 6 and
+         Version 8 File Types": "The header records for Version 8-style
+         transport files are all different from their Version 6 counterparts
+         in order to ensure that the files are rejected by the XPORT engine and
+         recognized differently by the %XPT2LOC macro." A version 5 file reads
+         exactly as before (D-037).
+         `%xpt2loc(libref=work, memlist=_all_, filespec=)` reads every member
+         of a version 5 or 8 transport file that MEMLIST= names (blank
+         separated, any case, a quoted name literal; _ALL_ every member) into
+         LIBREF= under the member name the file holds. FILESPEC= is a quoted
+         path or a fileref. Evidence: SAS's published source of the macro
+         (Usage Note 46944, "New SAS transport format and tools available",
+         attachment xpt2loc.sas): "%macro xpt2loc(libref=work,memlist=_all_,
+         filespec=);", its header ("This macro should be able to handle V5
+         transport files written by the XPORT engine. It should also handle V8
+         extended transport files written by the companion loc2xpt macro."),
+         and its reading of the headers, NAMESTRs, LABELV8/LABELV9 sections
+         (long names, labels over 40, format names over 8) and member names
+         (8 bytes in version 5, 32 in version 8). Its count of observations is
+         the source's: a positive OBS/OBSV8 count is exact; without one,
+         floor(section / record length) records, and when a record is under 80
+         bytes the all-blank records inside the last 80-byte record are dropped
+         from the end ("a design shortcoming for V5 transport is that a
+         legitimate observation with all blanks will be discarded"); a zero
+         byte is not a blank. So a member with a numeric column is not ended
+         at an all-zero record, unlike the engine.
+  Except: smallest behaviours, the documentation and the source silent:
+         - The call runs where it is expanded, after the text before it has
+           run, and leaves no text: SAS's macro generates DATA steps there. A
+           call inside a statement, and one through CALL EXECUTE, are gaps
+           (rc 2). The setup pass runs nothing.
+         - Messages: a missing file is "Physical file does not exist, <path>",
+           an unassigned fileref "No logical assign for filename <name>.", an
+           unassigned LIBREF= "Libref <name> is not assigned.", an undeclared
+           parameter "The keyword parameter <NAME> was not defined with the
+           macro.", a positional one "More positional parameters found than
+           defined." (the messages SAS gives for those causes); no FILESPEC=
+           is "%XPT2LOC: FILESPEC= is required". Each is rc 1.
+         - A file with no transport header creates nothing and says nothing,
+           as the macro's DATA step finds no header. A damaged member (a cut
+           header, a stated count the bytes cannot hold) is the engine's
+           "damaged or truncated" ERROR, rc 1, and creates nothing.
+         - Bytes after a member's last whole 80-byte record are not read.
+         - A member with no observations and no count is an empty data set
+           (the macro's generated step would read on: Usage Note 46944's
+           later fix of a zero-observation member).
+         - An ERROR for a version 8 file through the engine names the file
+           and %XPT2LOC: no SAS page found shows that log.
+         %LOC2XPT is not added: the fork writes version 5 only.
+  Check: tests/corpus/xport_v8_engine_rejects.sas, xpt2loc_members.sas,
+         xpt2loc_count.sas, xpt2loc_errors.sas, xpt2loc_gaps.sas,
+         xport_v8_read.sas,
+         xport_v8_longmember.sas, xport_v8_text_only_blank_records.sas,
+         xport_v8_text_count_blank_records.sas, exist_xport_member.sas; the
+         D-038 unit tests in src/xport.zig.

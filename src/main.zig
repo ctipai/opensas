@@ -396,6 +396,8 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     var session = sas.macro.Session.init(a, diags);
     session.setFilerefResolver(findFileref);
     session.setFilerefBinder(registerFilerefReadTime);
+    sas.macro.setXpt2loc(runXpt2loc);
+    defer sas.macro.setXpt2loc(null);
     // GH#13 GAP-callexecutemacro: publish the run's Session to the macro layer
     // so exec.zig's CALL EXECUTE can macro-process its argument at CALL TIME
     // (Macro Language: Reference printed p.123 — macro elements execute
@@ -1157,6 +1159,91 @@ fn readIfThere(io: Io, path: []const u8, a: std.mem.Allocator) error{OutOfMemory
     };
 }
 
+/// D-038: the XPORT engine reads version 5 only. No SAS page found shows the
+/// log of a version 8 file read through it, so this is the smallest ERROR: it
+/// names the file and what reads it. Nothing is read; rc 1.
+fn reportXportV8(diags: *sas.diag.Diagnostics, line: usize, path: []const u8) !void {
+    try diags.report(.err, line, "cannot load {s}: it is a version 8 transport file, which the XPORT engine does not read; %XPT2LOC reads it", .{path});
+}
+
+/// %XPT2LOC (D-038), called by the macro layer between steps: read every
+/// member of the transport file FILESPEC= (version 5 or 8) that MEMLIST= names
+/// into LIBREF=, by the member names the file holds, as SAS's macro writes
+/// `data &libref..<member>`. Messages SAS itself gives for the same causes:
+/// "No logical assign for filename", "Physical file does not exist",
+/// "Libref ... is not assigned".
+fn runXpt2loc(ctx_ptr: *anyopaque, args: sas.macro.Xpt2locArgs) std.mem.Allocator.Error!void {
+    const ctx: *StepCtx = @ptrCast(@alignCast(ctx_ptr));
+    if (ctx.ended) return;
+    const a = ctx.a;
+    const fs = args.filespec;
+    if (fs.len == 0) {
+        userErr(ctx.diags, "%XPT2LOC: FILESPEC= is required", .{});
+        return;
+    }
+    const path = if (fs[0] == '\'' or fs[0] == '"')
+        (if (fs.len >= 2 and fs[fs.len - 1] == fs[0]) fs[1 .. fs.len - 1] else fs[1..])
+    else findFileref(fs) orelse {
+        userErr(ctx.diags, "No logical assign for filename {s}.", .{fs});
+        return;
+    };
+    const work = eqi(args.libref, "work");
+    if (!work and findLibref(ctx.librefs.items, args.libref) == null) {
+        userErr(ctx.diags, "Libref {s} is not assigned.", .{args.libref});
+        return;
+    }
+    const iov = ctx.io orelse {
+        failLoud("%XPT2LOC needs file io", .{});
+        return;
+    };
+    const bytes = (try readIfThere(iov, path, a)) orelse {
+        userErr(ctx.diags, "Physical file does not exist, {s}", .{path});
+        return;
+    };
+    const members = sas.xport.readLibrary(a, bytes) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotXport => {
+            userErr(ctx.diags, "cannot load {s} (NotXport): the file exists but is damaged or truncated", .{path});
+            return;
+        },
+    };
+    // MEMLIST=: names separated by blanks, a quoted name with or without a
+    // closing N (a name literal), compared in upper case; _ALL_ is every member.
+    var wanted: std.ArrayList([]const u8) = .empty;
+    var all = false;
+    var i: usize = 0;
+    const ml = args.memlist;
+    while (i < ml.len) {
+        while (i < ml.len and (ml[i] == ' ' or ml[i] == '\t')) i += 1;
+        if (i >= ml.len) break;
+        var nm: []const u8 = undefined;
+        if (ml[i] == '\'' or ml[i] == '"') {
+            const q = ml[i];
+            const e = std.mem.indexOfScalarPos(u8, ml, i + 1, q) orelse ml.len;
+            nm = ml[i + 1 .. e];
+            i = @min(e + 1, ml.len);
+            if (i < ml.len and (ml[i] == 'n' or ml[i] == 'N')) i += 1;
+        } else {
+            const st = i;
+            while (i < ml.len and ml[i] != ' ' and ml[i] != '\t') i += 1;
+            nm = ml[st..i];
+        }
+        if (eqi(nm, "_all_")) all = true else try wanted.append(a, nm);
+    }
+    for (members) |ds| {
+        const take = all or for (wanted.items) |w| {
+            if (eqi(w, ds.name)) break true;
+        } else false;
+        if (!take) continue;
+        const full = if (work) ds.name else try std.fmt.allocPrint(a, "{s}.{s}", .{ args.libref, ds.name });
+        ds.name = full;
+        ctx.lib.put(full, ds) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return, // the library reported why (a read-only libref)
+        };
+    }
+}
+
 fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, toks: []const Token, loaded_ro: *std.ArrayList(*sas.dataset.Dataset), damaged: *std.StringHashMap(void), diags: *sas.diag.Diagnostics) !void {
     for (toks, 0..) |t, i| {
         if (t.tag != .name) continue;
@@ -1179,6 +1266,13 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                 // like any absent member — a typo'd name no longer silently
                 // reads the wrong dataset. An XPT stamp truncates to 8 chars, so
                 // a longer request also matches on its first 8.
+                // D-038: the XPORT engine rejects a version 8 file whatever
+                // member is asked for; %XPT2LOC reads it.
+                if (sas.xport.isV8(bytes)) {
+                    try reportXportV8(diags, t.line, two.lr.dir);
+                    try damaged.put(t.text, {});
+                    continue;
+                }
                 const held = sas.io.stampedMemberName(two.lr.dir, bytes);
                 const name_ok = eqi(two.ds, held) or
                     (two.ds.len > 8 and held.len == 8 and eqi(two.ds[0..8], held));
@@ -1199,6 +1293,10 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                         }
                     } else |e| switch (e) {
                         error.OutOfMemory => return error.OutOfMemory,
+                        error.Version8 => {
+                            try reportXportV8(diags, t.line, two.lr.dir);
+                            try damaged.put(t.text, {});
+                        },
                         // NOTE-truncreadmsg: a PRESENT but unreadable member
                         // (truncated/damaged sas7bdat/xpt) was swallowed here
                         // and surfaced downstream as "File X does not exist" —
@@ -1233,6 +1331,11 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                 }
             } else |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Version8 => {
+                    try reportXportV8(diags, t.line, path);
+                    try damaged.put(t.text, {});
+                    break;
+                },
                 // NOTE-truncreadmsg (as above): report the present-but-damaged
                 // member and STOP probing — falling through to a stale .csv
                 // sidecar would silently read superseded data (D-002).

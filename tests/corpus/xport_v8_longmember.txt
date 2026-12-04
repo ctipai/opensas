@@ -1,6 +1,6 @@
                           The CONTENTS Procedure
 
-Data Set Name  lm.a_member_name_of_thirty_two_chr
+Data Set Name  A_MEMBER_NAME_OF_THIRTY_TWO_CHR
 Observations   2
 Variables      2
 

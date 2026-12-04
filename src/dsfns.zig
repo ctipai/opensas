@@ -16,6 +16,7 @@ const Library = exec.Library;
 const Dataset = @import("dataset.zig").Dataset;
 const Value = @import("value.zig").Value;
 const sio = @import("io.zig");
+const xport = @import("xport.zig");
 
 const OpenDs = struct {
     ds: *Dataset,
@@ -140,16 +141,26 @@ fn diskPath(name: []const u8) error{OutOfMemory}!?[]const u8 {
     // EXIST answered 1 for any member name while SET of that name failed.
     if (sio.endsWithIgnoreCase(lr.dir, ".sas7bdat") or sio.endsWithIgnoreCase(lr.dir, ".xpt")) {
         const bytes = (try sio.readFileRaw(arena(), lr.dir)) orelse return null;
+        // D-038: the XPORT engine holds no member of a version 8 file.
+        if (sio.endsWithIgnoreCase(lr.dir, ".xpt") and xport.isV8(bytes)) return null;
         const held = sio.stampedMemberName(lr.dir, bytes);
         const ok = eqi(member, held) or (member.len > 8 and held.len == 8 and eqi(member[0..8], held));
         return if (ok) lr.dir else null;
     }
-    if (try memberPath(lr.dir, member)) |p| return p;
+    if (try memberPath(lr.dir, member)) |p| return notV8(p);
     var mbuf: [32]u8 = undefined; // SAS member names are <= 32 chars
     if (member.len > mbuf.len) return null;
     const lower = std.ascii.lowerString(&mbuf, member);
     if (std.mem.eql(u8, lower, member)) return null;
-    return memberPath(lr.dir, lower);
+    return notV8((try memberPath(lr.dir, lower)) orelse return null);
+}
+
+/// D-038: a directory library's `.xpt` member that is a version 8 file is no
+/// member the XPORT engine serves.
+fn notV8(path: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (!sio.endsWithIgnoreCase(path, ".xpt")) return path;
+    const bytes = (try sio.readFileRaw(arena(), path)) orelse return path;
+    return if (xport.isV8(bytes)) null else path;
 }
 
 /// Disk members OPEN has lazy-loaded, keyed by name — one load per member no

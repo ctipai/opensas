@@ -27,7 +27,8 @@
 //! 32-char member name in the first descriptor record, the full variable name
 //! at NAMESTR 88..120 (label length at 120..122), an optional LABELV8/LABELV9
 //! section after the NAMESTRs for labels over 40 and names/formats over 8, and
-//! the observation count in the OBSV8 header. `read` takes both; `write` still
+//! the observation count in the OBSV8 header. `read` (the XPORT engine) takes
+//! v5 only and refuses v8; `readLibrary` (%XPT2LOC) takes both (D-038); `write`
 //! emits v5.
 
 const std = @import("std");
@@ -53,25 +54,66 @@ const Var = struct {
 /// ERROR is reported first) — main's write path switches on exactly these two.
 pub const Error = error{ NotXport, OutOfMemory };
 
-/// Parse an XPORT v5 or v8 file into a Dataset named `name` (its first member).
-pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Dataset {
+/// `read` refuses a version 8 file: the XPORT engine reads version 5 only
+/// (D-038). %XPT2LOC reads both, through `readLibrary`.
+pub const ReadError = Error || error{Version8};
+
+/// Whether `bytes` start with the version 8 LIBRARY header (`LIBV8`).
+pub fn isV8(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, "HEADER RECORD*******LIBV8   HEADER");
+}
+
+/// How a member's observations are counted: as the XPORT engine reads a
+/// version 5 member (D-037), or as SAS's %XPT2LOC macro does (D-038).
+const Mode = enum { engine, xpt2loc };
+
+/// The XPORT engine: parse a version 5 file into a Dataset named `name` (its
+/// first member). A version 8 file is error.Version8 (D-038): TS-140 v8, "the
+/// header records for Version 8-style transport files are all different from
+/// their Version 6 counterparts in order to ensure that the files are rejected
+/// by the XPORT engine and recognized differently by the %XPT2LOC macro".
+pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) ReadError!*Dataset {
+    if (isV8(bytes)) return error.Version8;
     if (bytes.len < 640) return error.NotXport;
-    // The LIBRARY header names the version: `LIBRARY ` (v5) or `LIBV8   ` (v8,
-    // also what SAS 9 writes with the %LOC2XPT/XPORT V8 engine). Every later
-    // section header then carries the matching v8 spelling.
-    const v8 = if (std.mem.startsWith(u8, bytes, "HEADER RECORD*******LIBRARY HEADER"))
-        false
-    else if (std.mem.startsWith(u8, bytes, "HEADER RECORD*******LIBV8   HEADER"))
-        true
-    else
-        return error.NotXport;
-    var p: usize = 240; // LIBRARY header + 2 real header records
+    if (!std.mem.startsWith(u8, bytes, "HEADER RECORD*******LIBRARY HEADER")) return error.NotXport;
+    return (try readMember(a, bytes, 240, false, .engine, name)).ds;
+}
+
+/// %XPT2LOC (D-038): every member of a version 5 or version 8 transport file,
+/// each named by the member name its descriptor holds, in file order. Not a
+/// transport file at all: an empty list (SAS's macro finds no header and
+/// writes nothing). A damaged member: NotXport.
+pub fn readLibrary(a: std.mem.Allocator, bytes: []const u8) Error![]*Dataset {
+    var out: std.ArrayList(*Dataset) = .empty;
+    const v8 = isV8(bytes);
+    if (!v8 and !std.mem.startsWith(u8, bytes, "HEADER RECORD*******LIBRARY HEADER")) return out.items;
+    if (bytes.len < 640) return error.NotXport;
+    var p: usize = 240;
+    while (p < bytes.len) {
+        if (!header(bytes, p, if (v8) "MEMBV8  " else "MEMBER  ")) return error.NotXport;
+        const m = try readMember(a, bytes, p, v8, .xpt2loc, null);
+        try out.append(a, m.ds);
+        p = m.end;
+    }
+    return out.items;
+}
+
+const Member = struct { ds: *Dataset, end: usize };
+
+/// One member from its MEMBER header at `start`. `name` null: the member name
+/// its first descriptor record holds (8 bytes in version 5, 32 in version 8).
+/// `end` is where the member's observations end: the next member's header or
+/// the end of the file.
+fn readMember(a: std.mem.Allocator, bytes: []const u8, start: usize, v8: bool, mode: Mode, name: ?[]const u8) Error!Member {
+    var p = start;
     if (!header(bytes, p, if (v8) "MEMBV8  " else "MEMBER  ")) return error.NotXport;
     const namestr_size = parseNum(bytes[p + 74 .. p + 78]) orelse 140;
     // data set label: bytes 32..72 of the second descriptor record (same in v8;
     // v8 widens only the member NAME, in the first record)
     const ds_label = if (bytes.len >= p + 240 + 72) trimTrail(bytes[p + 240 + 32 .. p + 240 + 72]) else "";
     if (!header(bytes, p + 80, if (v8) "DSCPTV8 " else "DSCRPTR ")) return error.NotXport;
+    if (p + 160 + 40 > bytes.len) return error.NotXport;
+    const stamp = trimTrail(bytes[p + 160 + 8 .. p + 160 + @as(usize, if (v8) 40 else 16)]);
     p += 80 + 80 + 160; // MEMBER header, DSCRPTR header, 2 descriptor records
     if (!header(bytes, p, if (v8) "NAMSTV8 " else "NAMESTR ")) return error.NotXport;
     const nvars = parseNum(bytes[p + 54 .. p + 58]) orelse return error.NotXport;
@@ -162,7 +204,7 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
     p += 80; // OBS header
 
     const ds = try a.create(Dataset);
-    ds.* = Dataset.init(a, name);
+    ds.* = Dataset.init(a, name orelse try a.dupe(u8, stamp));
     if (ds_label.len > 0) ds.label = try a.dupe(u8, ds_label);
     for (vars) |v| {
         _ = try ds.addColumn(v.name, if (v.is_char) .char else .num);
@@ -172,17 +214,13 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
         if (try fmtSpec(a, v.form, v.nfl, v.nfd)) |f| ds.setFormat(v.name, f);
         if (try fmtSpec(a, v.iform, v.nifl, v.nifd)) |f| ds.setInformat(v.name, f);
     }
-    if (obs_len == 0) return ds;
-
     // F7(b): the observation section ends at the NEXT member's header. The V5
     // format is a LIBRARY — repeated MEMBER sections are legal — and sections
     // are 80-aligned, so a following member starts with a "HEADER RECORD***…"
     // signature on an 80-byte boundary. Without this bound the walk decoded
-    // member 2's headers as garbage observations appended to member 1 (the
-    // trailing blank padding is shorter than one obs record, so the all-blank
-    // break never fired). Member 1 reads back with exactly its own rows;
-    // exposing later members as datasets is not supported (one member per
-    // libref file — the same line as the writer).
+    // member 2's headers as garbage observations appended to member 1. The
+    // engine serves the first member (one member per libref file — the same
+    // line as the writer); %XPT2LOC reads every member.
     var obs_end = bytes.len;
     var b = p;
     while (b + 20 <= bytes.len) : (b += 80) {
@@ -190,6 +228,11 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
             obs_end = b;
             break;
         }
+    }
+    if (obs_len == 0) return .{ .ds = ds, .end = obs_end };
+    if (mode == .xpt2loc) {
+        try readObsXpt2loc(a, ds, vars, bytes[p..obs_end], obs_len, nobs);
+        return .{ .ds = ds, .end = obs_end };
     }
     // Observations to the member boundary. A stated v8 count reads exactly
     // that many. Without one, a member with a numeric column stops at its
@@ -241,7 +284,7 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
     // decodes as rows.)
     if (nobs) |n| {
         if (nread != n) return error.NotXport;
-        return ds;
+        return .{ .ds = ds, .end = obs_end };
     }
     // GAP-xportio-low F13: a non-blank tail after the last full observation
     // is a TRUNCATED/damaged file — v5 carries no observation count, so a cut
@@ -255,7 +298,53 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
     if (!broke_blank and o < sect_end and !allBlank(bytes[o..sect_end]))
         return error.NotXport;
     if (text_only) dropClosingBlank(ds, bytes[p..sect_end], obs_len);
-    return ds;
+    return .{ .ds = ds, .end = obs_end };
+}
+
+/// %XPT2LOC's count of a member's observations (D-038), from SAS's published
+/// source of the macro (Usage Note 46944): a positive OBS/OBSV8 count is
+/// exact. Without one the member holds floor(section / record length)
+/// records, and when a record is under 80 bytes the all-blank records inside
+/// the last 80-byte record are dropped, from the end back to the first with a
+/// value ("a legitimate observation with all blanks will be discarded"). The
+/// section is its whole 80-byte records; bytes after them are not read.
+fn readObsXpt2loc(a: std.mem.Allocator, ds: *Dataset, vars: []const Var, sect_in: []const u8, obs_len: usize, nobs: ?usize) Error!void {
+    const sect = sect_in[0 .. sect_in.len / 80 * 80];
+    const n: usize = if (nobs) |c| blk: {
+        if (c * obs_len > sect.len) return error.NotXport; // a count the bytes cannot hold
+        break :blk c;
+    } else blk: {
+        var k = sect.len / obs_len;
+        if (obs_len < 80 and sect.len >= 80) {
+            const lastrec = sect[sect.len - 80 ..];
+            var j = (k * obs_len) % 80;
+            if (j == 0) j = 80;
+            // SAS: do j = j + 1 - lrecl to 1 by -lrecl (1-based starts)
+            while (j >= obs_len) : (j -= obs_len) {
+                // SAS compares the text with ' ': only blanks are blank, a
+                // zero byte (an all-zero number) is not
+                const rec = lastrec[j - obs_len .. j];
+                if (std.mem.indexOfNone(u8, rec, " ") != null) break;
+                k -= 1;
+            }
+        }
+        break :blk k;
+    };
+    for (0..n) |r| {
+        const rec = sect[r * obs_len ..][0..obs_len];
+        const cells = try a.alloc(Value, vars.len);
+        var col: usize = 0;
+        for (vars, 0..) |v, i| {
+            const field = rec[col .. col + v.len];
+            cells[i] = if (v.is_char) .{ .str = try a.dupe(u8, trimTrail(field)) } else blk: {
+                var f8 = [_]u8{0} ** 8;
+                @memcpy(f8[0..field.len], field);
+                break :blk ibmToValue(&f8);
+            };
+            col += v.len;
+        }
+        try ds.rows.append(a, cells);
+    }
 }
 
 /// D-037: a text-only member's closing all-blank records are dropped, all of
@@ -935,6 +1024,13 @@ test "XPORT round-trip keeps the data set label; over 40 chars warns and truncat
 /// Re-frame a v5 `write` as v8: rename the five section headers and, when
 /// `labels` is given, insert it (a LABELV8/LABELV9 section, already padded to
 /// 80) right before the OBS header. Test-only: the writer emits v5.
+/// The first member %XPT2LOC reads from `bytes` (D-038).
+fn firstMember(a: std.mem.Allocator, bytes: []const u8) !*Dataset {
+    const ms = try readLibrary(a, bytes);
+    if (ms.len == 0) return error.NotXport;
+    return ms[0];
+}
+
 fn asV8(a: std.mem.Allocator, v5: []const u8, labels: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     var p: usize = 0;
@@ -977,7 +1073,7 @@ test "XPORT v8 read: LABELV9 restores a long name, a label over 40 and long form
     try sec.appendSlice(a, name ++ label ++ fmt ++ ifmt);
     while (sec.items.len % 80 != 0) try sec.append(a, ' ');
 
-    const back = try read(a, try asV8(a, v5, sec.items), "lv9");
+    const back = try firstMember(a, try asV8(a, v5, sec.items));
     const c = back.columns.items[0];
     try t.expectEqualStrings(name, c.name);
     try t.expectEqualStrings(label, c.label.?);
@@ -1025,8 +1121,8 @@ test "XPORT read (D-037): a text-only member keeps its blank records at the star
         var ds = try textOnly(a, c[0]);
         const v5 = try write(a, &ds);
         try t.expectEqualStrings(c[1], try rowNames(a, try read(a, v5, "txt")));
-        // v8 with a zero OBSV8 count reads by the same rule
-        try t.expectEqualStrings(c[1], try rowNames(a, try read(a, try asV8(a, v5, ""), "txt")));
+        // %XPT2LOC on the v8 form with a zero OBSV8 count: the same rows here
+        try t.expectEqualStrings(c[1], try rowNames(a, try firstMember(a, try asV8(a, v5, ""))));
     }
 }
 
@@ -1108,7 +1204,7 @@ test "XPORT v8 read (D-037): a stated count keeps a text-only member's closing b
     const v8 = try asV8(a, try write(a, &ds), "");
     const obs_hdr = std.mem.indexOf(u8, v8, "HEADER RECORD*******OBSV8   ").?;
     @memcpy(v8[obs_hdr + 48 .. obs_hdr + 80], "             24                 ");
-    try t.expectEqualStrings("r1,r2," ++ "_," ** 22, try rowNames(a, try read(a, v8, "txt")));
+    try t.expectEqualStrings("r1,r2," ++ "_," ** 22, try rowNames(a, try firstMember(a, v8)));
 }
 
 test "XPORT read (D-037): line ends after a text-only member are left out, other bytes there are a cut record" {
@@ -1161,13 +1257,13 @@ test "XPORT v8 read: a stated OBSV8 count is exact, and a short file is LOUD" {
     // stamp "3" into the OBSV8 header's count field (bytes 48..80)
     const obs_hdr = std.mem.indexOf(u8, v8, "HEADER RECORD*******OBSV8   ").?;
     @memcpy(v8[obs_hdr + 48 .. obs_hdr + 80], "              3                 ");
-    const back = try read(a, v8, "cnt");
+    const back = try firstMember(a, v8);
     try t.expectEqual(@as(usize, 3), back.rows.items.len);
     // A count the bytes cannot hold is a damaged file, never fewer rows. An
     // overstated count that still fits inside the final 80-byte padding is
     // not detectable from the bytes.
     @memcpy(v8[obs_hdr + 48 .. obs_hdr + 80], "            100                 ");
-    try t.expectError(error.NotXport, read(a, v8, "cnt"));
+    try t.expectError(error.NotXport, firstMember(a, v8));
 }
 
 test "XPORT v8 read: a file cut anywhere in its headers, NAMESTRs or LABELV8 is NotXport, never an out-of-bounds read" {
@@ -1187,7 +1283,7 @@ test "XPORT v8 read: a file cut anywhere in its headers, NAMESTRs or LABELV8 is 
     try sec.appendSlice(a, "LONG_NAME_" ++ label);
     while (sec.items.len % 80 != 0) try sec.append(a, ' ');
     const full = try asV8(a, try write(a, &ds), sec.items);
-    _ = try read(a, full, "cut"); // the uncut file reads
+    _ = try firstMember(a, full); // the uncut file reads
 
     const ns_hdr = std.mem.indexOf(u8, full, "HEADER RECORD*******NAMSTV8 ").?;
     const lab_hdr = std.mem.indexOf(u8, full, "HEADER RECORD*******LABELV8 ").?;
@@ -1197,7 +1293,7 @@ test "XPORT v8 read: a file cut anywhere in its headers, NAMESTRs or LABELV8 is 
     // record and padding, and every length 0..79 into the final header record
     var cut = ns_hdr;
     while (cut < obs_hdr + 80) : (cut += 1)
-        try t.expectError(error.NotXport, read(a, full[0..cut], "cut"));
+        try t.expectError(error.NotXport, firstMember(a, full[0..cut]));
     try t.expect(lab_hdr > ns_hdr and obs_hdr > lab_hdr); // the sweep spans all three
 }
 
@@ -1230,4 +1326,86 @@ test "XPORT read: a short numeric (LENGTH 3) keeps its high-order bytes; length 
     try t.expectError(error.NotXport, read(a, out.items, "sn"));
     out.items[640 + 5] = 0; // nor a 0-byte one
     try t.expectError(error.NotXport, read(a, out.items, "sn"));
+}
+
+test "XPORT engine (D-038): a version 8 file is error.Version8, a version 5 file reads as before" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = try textOnly(a, "xx");
+    const v5 = try write(a, &ds);
+    try t.expectEqualStrings("r1,r2,", try rowNames(a, try read(a, v5, "txt")));
+    try t.expectError(error.Version8, read(a, try asV8(a, v5, ""), "txt"));
+    // the header alone decides it, also on a file cut short
+    try t.expectError(error.Version8, read(a, (try asV8(a, v5, ""))[0..80], "txt"));
+}
+
+test "%XPT2LOC (D-038): the published macro's count of observations" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 10-byte records, no count: floor(240 / 10) = 24 records, of which the
+    // blank ones inside the last 80-byte record (records 17..24) are dropped
+    // from the end; the blank records 3..16 before it are kept
+    var d1 = try textOnly(a, "xx" ++ "_" ** 22);
+    try t.expectEqualStrings("r1,r2," ++ "_," ** 14, try rowNames(a, try firstMember(a, try write(a, &d1))));
+    try t.expectEqualStrings("r1,r2," ++ "_," ** 14, try rowNames(a, try firstMember(a, try asV8(a, try write(a, &d1), ""))));
+    // a value in the last 80-byte record stops the drop there
+    var d2 = try textOnly(a, "x" ++ "_" ** 17 ++ "x" ++ "_" ** 2);
+    try t.expectEqual(@as(usize, 19), (try firstMember(a, try write(a, &d2))).rows.items.len);
+    // a record of 80 bytes or more: nothing is dropped, blank records kept
+    var wide = Dataset.init(a, "wide");
+    _ = try wide.addColumn("c", .char);
+    wide.setLen("c", 100);
+    try wide.appendRow(&.{.{ .str = "v" }});
+    try wide.appendRow(&.{.{ .str = "" }});
+    try t.expectEqual(@as(usize, 2), (try firstMember(a, try write(a, &wide))).rows.items.len);
+    // a member with a numeric column reads past an all-blank-and-zero record
+    var mix = Dataset.init(a, "mix");
+    _ = try mix.addColumn("n", .num);
+    _ = try mix.addColumn("c", .char);
+    try mix.appendRow(&.{ .{ .num = 1 }, .{ .str = "a" } });
+    try mix.appendRow(&.{ .{ .num = 0 }, .{ .str = "" } });
+    try mix.appendRow(&.{ .{ .num = 3 }, .{ .str = "c" } });
+    try t.expectEqual(@as(usize, 3), (try firstMember(a, try write(a, &mix))).rows.items.len);
+    // a zero number is zero bytes, not blanks: a closing record holding 0
+    // is kept (the engine ends the member at it)
+    var zero = Dataset.init(a, "zero");
+    _ = try zero.addColumn("n", .num);
+    try zero.appendRow(&.{.{ .num = 5 }});
+    try zero.appendRow(&.{.{ .num = 0 }});
+    try t.expectEqual(@as(usize, 2), (try firstMember(a, try write(a, &zero))).rows.items.len);
+    try t.expectEqual(@as(usize, 1), (try read(a, try write(a, &zero), "zero")).rows.items.len);
+    // bytes after the last whole 80-byte record are not read
+    const tailed = try std.fmt.allocPrint(a, "{s}\n", .{try write(a, &mix)});
+    try t.expectEqual(@as(usize, 3), (try firstMember(a, tailed)).rows.items.len);
+}
+
+test "%XPT2LOC (D-038): every member, by its own name; not a transport file is no member" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var one = try textOnly(a, "xx");
+    one.name = "first";
+    var two = Dataset.init(a, "second");
+    _ = try two.addColumn("n", .num);
+    try two.appendRow(&.{.{ .num = 7 }});
+    const f1 = try write(a, &one);
+    const f2 = try write(a, &two);
+    // a library of two members: the second file's members after the first's
+    const lib = try std.fmt.allocPrint(a, "{s}{s}", .{ f1, f2[240..] });
+    const ms = try readLibrary(a, lib);
+    try t.expectEqual(@as(usize, 2), ms.len);
+    try t.expectEqualStrings("first", ms[0].name);
+    try t.expectEqualStrings("second", ms[1].name);
+    try t.expectEqual(@as(usize, 2), ms[0].rows.items.len);
+    try t.expectEqual(@as(f64, 7), ms[1].rows.items[0][0].num);
+    // the engine still serves only the first member
+    try t.expectEqual(@as(usize, 2), (try read(a, lib, "first")).rows.items.len);
+    try t.expectEqual(@as(usize, 0), (try readLibrary(a, "not a transport file")).len);
+    // a damaged member is NotXport
+    try t.expectError(error.NotXport, readLibrary(a, lib[0 .. lib.len - 85]));
 }

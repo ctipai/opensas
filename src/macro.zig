@@ -2118,6 +2118,10 @@ fn handlePercent(st: *State, src: []const u8, at: usize, out: *std.ArrayList(u8)
     if (g_mautosource and g_sasautos_count > 0 and try tryAutocall(st, word)) {
         return handleCall(st, src, j, word, out);
     }
+    // %XPT2LOC, the SAS autocall macro that reads a version 5 or 8 transport
+    // file into a library (D-038). A macro of that name the program defines
+    // or an autocall library holds wins, as it would in SAS.
+    if (eqi(word, "xpt2loc")) return handleXpt2loc(st, src, j, out);
 
     // Unknown `%word` — an apparent macro invocation with no matching definition.
     // SAS emits `WARNING: Apparent invocation of macro X not resolved.` and drops
@@ -2961,6 +2965,97 @@ const MacroFn = enum { scan, substr, upcase, lowcase, index, length, left, trim,
 /// Any other mnemonic — including _DSEMTR/_SENOCHN, named in Table 23.4 but
 /// never given a value in the doc — FAILS LOUD instead of guessing: a wrong
 /// code compared against _IORC_ silently takes the wrong branch.
+/// The arguments of a %XPT2LOC call, resolved: LIBREF= (default WORK),
+/// MEMLIST= (default _ALL_) and FILESPEC= (a quoted path or a fileref), as
+/// SAS's `%macro xpt2loc(libref=work,memlist=_all_,filespec=);` declares them.
+pub const Xpt2locArgs = struct { libref: []const u8, memlist: []const u8, filespec: []const u8 };
+pub const Xpt2locFn = *const fn (*anyopaque, Xpt2locArgs) Error!void;
+var g_xpt2loc: ?Xpt2locFn = null;
+/// main.zig installs the reader that runs a %XPT2LOC call between steps.
+pub fn setXpt2loc(f: ?Xpt2locFn) void {
+    g_xpt2loc = f;
+}
+
+/// `%xpt2loc(libref=, memlist=, filespec=)` (D-038). SAS's macro generates
+/// DATA steps that read the file; here the call runs at the point it is
+/// expanded, after the text before it has run, and leaves no text. The setup
+/// pass, whose text is thrown away, runs nothing.
+fn handleXpt2loc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8)) Error!usize {
+    var args: Xpt2locArgs = .{ .libref = "work", .memlist = "_all_", .filespec = "" };
+    var end = from;
+    if (parenArg(src, from)) |pa| {
+        end = pa.end;
+        var depth: usize = 0;
+        var q: u8 = 0;
+        var startp: usize = 0;
+        var i: usize = 0;
+        while (i <= pa.text.len) : (i += 1) {
+            const c: u8 = if (i < pa.text.len) pa.text[i] else ',';
+            if (q != 0) {
+                if (c == q) q = 0;
+                continue;
+            }
+            if (c == '\'' or c == '"') {
+                q = c;
+            } else if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                if (depth > 0) depth -= 1;
+            } else if (c == ',' and depth == 0) {
+                const piece = std.mem.trim(u8, pa.text[startp..@min(i, pa.text.len)], " \t\r\n");
+                startp = i + 1;
+                if (piece.len == 0) continue;
+                const eq = std.mem.indexOfScalar(u8, piece, '=') orelse {
+                    try st.diags.macroErr(0, "More positional parameters found than defined.", .{});
+                    return end;
+                };
+                const key = std.mem.trim(u8, piece[0..eq], " \t\r\n");
+                const val = std.mem.trim(u8, try resolveText(st, piece[eq + 1 ..]), " \t\r\n");
+                if (eqi(key, "libref")) {
+                    args.libref = val;
+                } else if (eqi(key, "memlist")) {
+                    args.memlist = val;
+                } else if (eqi(key, "filespec")) {
+                    args.filespec = val;
+                } else {
+                    try st.diags.macroErr(0, "The keyword parameter {s} was not defined with the macro.", .{try upperDup(st.a, key)});
+                    return end;
+                }
+            }
+        }
+    }
+    const run = g_xpt2loc orelse {
+        // A real run with no reader installed (the web build reads no file).
+        if (st.plain_put and st.exec_fn != null) {
+            diag.markGap();
+            try st.diags.macroErr(0, "%XPT2LOC is not supported here", .{});
+        }
+        return end;
+    };
+    if (st.exec_fn == null) {
+        // CALL EXECUTE queues generated text; this call generates none.
+        if (st.plain_put) {
+            diag.markGap();
+            try st.diags.macroErr(0, "%XPT2LOC through CALL EXECUTE is not supported", .{});
+        }
+        return end; // the setup pass
+    }
+    if (!stmtBoundary(out.items)) {
+        diag.markGap();
+        try st.diags.macroErr(0, "%XPT2LOC inside a statement is not supported", .{});
+        return end;
+    }
+    // Run the text before the call first, as at a step boundary.
+    if (out.items.len > 0) {
+        try traceGenerated(st, out);
+        try st.exec_fn.?(st.exec_ctx.?, try unmaskTriggers(st.a, out.items));
+        out.clearRetainingCapacity();
+        st.mprint_cursor = 0;
+    }
+    try run(st.exec_ctx.?, args);
+    return end;
+}
+
 fn handleSysrc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8)) Error!usize {
     const pa = parenArg(src, from) orelse {
         try st.diags.macroErr(0, "%SYSRC requires a parenthesized _IORC_ mnemonic, e.g. %sysrc(_sok)", .{});

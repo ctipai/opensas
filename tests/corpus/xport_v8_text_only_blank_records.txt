@@ -1,7 +1,7 @@
                           The CONTENTS Procedure
 
-Data Set Name  t.text_only_member_with_long_name
-Observations   11
+Data Set Name  TEXT_ONLY_MEMBER_WITH_LONG_NAME
+Observations   16
 Variables      2
 
               Alphabetic List of Variables and Attributes
@@ -20,4 +20,9 @@ Variables      2
 9 610A6220 6C6620202020
 10 610D6220 637220202020
 11 610D0A20 63726C662020
-n=11 _N_=11
+12 20202020 202020202020
+13 20202020 202020202020
+14 20202020 202020202020
+15 20202020 202020202020
+16 20202020 202020202020
+n=16 _N_=16
