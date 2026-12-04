@@ -1,5 +1,5 @@
 /* An id %SYSFUNC(PRXPARSE) makes in open code was made by no step: it lives
-   for the run, so every step can use it (D-031), as before. */
+   for the run, so every step can use it (D-036), as before. */
 %let rx = %sysfunc(prxparse(/b(c)/));
 data _null_;
   p = prxmatch(&rx, 'abc');

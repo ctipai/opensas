@@ -86,6 +86,9 @@ pub const Diagnostics = struct {
     /// property (CLIN-failloud). Set by main's OPTIONS branch exactly like
     /// suppress_notes; read by main's runExpanded gate (D-024).
     syntax_check: bool = true,
+    /// Documented warning conditions can require rc 1 without becoming errors
+    /// or stopping subsequent steps. Ordinary warnings retain their old status.
+    warning_status: bool = false,
 
     pub fn init(arena: std.mem.Allocator) Diagnostics {
         return .{ .arena = arena, .list = .empty };
@@ -123,6 +126,12 @@ pub const Diagnostics = struct {
         return e;
     }
 
+    /// SAS numbers some syntax errors and prints their code before the colon.
+    pub fn numberedError(self: *Diagnostics, code: []const u8, message: []const u8) error{OutOfMemory}!void {
+        try self.report(.err, 0, "ERROR {s}: {s}", .{ code, message });
+        self.list.items[self.list.items.len - 1].plain = true;
+    }
+
     /// Record a macro-scoped ERROR: loud in the log and non-zero exit, but
     /// exempt from syntax-check step-skipping (see Diagnostic.recoverable).
     pub fn macroErr(self: *Diagnostics, line: usize, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
@@ -145,7 +154,8 @@ pub const Diagnostics = struct {
         return self.recoverableErr(line, fmt, args);
     }
 
-    fn recoverableErr(self: *Diagnostics, line: usize, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+    /// Report an error that leaves the step and subsequent processing active.
+    pub fn recoverableErr(self: *Diagnostics, line: usize, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
         const message = try std.fmt.allocPrint(self.arena, fmt, args);
         try self.list.append(self.arena, .{
             .severity = .err,
@@ -154,6 +164,11 @@ pub const Diagnostics = struct {
             .recoverable = true,
             .expanded = self.expansion_space,
         });
+    }
+
+    pub fn warnStatus(self: *Diagnostics, line: usize, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+        try self.warn(line, fmt, args);
+        self.warning_status = true;
     }
 
     pub fn warn(self: *Diagnostics, line: usize, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
@@ -231,7 +246,7 @@ pub const Diagnostics = struct {
     /// error (BUG-badaritywrongtype: a wrong-arity call) must not poison later
     /// steps: real SAS logs "ERROR: The function ABS referenced by the %SYSFUNC
     /// or %QSYSFUNC macro function has too many arguments." and STILL executes
-    /// the steps after it (oracle probe 2026-10-31: a following `data _null_`
+    /// the steps after it (oracle: a following `data _null_`
     /// step ran, rc 2). Same recoverable class as macroErr/rcErr, scoped to the
     /// LAST diagnostic so only this call's error is downgraded. Callers must
     /// not invoke it for OutOfMemory (which records no .err to downgrade).
@@ -430,4 +445,19 @@ test "syntax_check defaults ON; spendStepErrors keeps the error loud, drops the 
 
     diags.syntax_check = true; // OPTIONS SYNTAXCHECK re-arms the gate itself
     try std.testing.expect(diags.syntax_check);
+}
+
+test "explicit warning status is nonfatal and distinct from ordinary warnings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var d = Diagnostics.init(arena.allocator());
+    try d.warn(1, "ordinary warning", .{});
+    try std.testing.expect(!d.warning_status);
+    try d.warnStatus(2, "warning with a process condition", .{});
+    try std.testing.expect(d.warning_status);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expect(!d.hasStepErrors());
+    try std.testing.expectEqual(Severity.warning, d.list.items[1].severity);
+    try std.testing.expectEqual(@as(u8, 1), exitCode(false, d.hasErrors() or d.warning_status));
+    try std.testing.expectEqual(@as(u8, 2), exitCode(true, d.hasErrors() or d.warning_status));
 }

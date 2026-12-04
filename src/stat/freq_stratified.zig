@@ -15,6 +15,14 @@ fn normal(statistic: f64, z: f64) Normal {
     const p = @exp(fns.logStdNormTail(@abs(z)));
     return .{ .statistic = statistic, .z = z, .p_one = p, .p_two = 2 * p };
 }
+test "ordered-test normal tails remain defined at zero and accurate near a zero effect" {
+    try std.testing.expectEqual(@as(f64, 0.5), normal(0, 0).p_one);
+    // Direct normal integral at the standardized kappa in the paired-table M9 probe.
+    for ([_]f64{ -0.03713736020982, 0.03713736020982 }) |z| {
+        try std.testing.expectApproxEqAbs(@as(f64, 0.4851877417118), normal(0, z).p_one, 1e-14);
+    }
+}
+
 fn chi(x: f64, df: f64) Chi {
     return .{ .statistic = x, .df = df, .p = chiTail(x, df) };
 }
@@ -61,28 +69,69 @@ pub fn trend(m: Matrix) Error!?Normal {
     const by_row = m.cols == 2;
     const len = if (by_row) m.rows else m.cols;
     const scores = if (by_row) m.row_scores else m.col_scores;
-    var successes: f64 = 0;
-    var weighted: f64 = 0;
+    // A finite affine score transformation cannot alter Z except for its sign
+    // (S154 physical pp.3213-3214). Center before accumulating and normalize
+    // the spread before squaring: raw score sums lose offsets or overflow for
+    // valid large scores, and squaring small scores can underflow to zero.
+    // Zero-frequency levels must not choose the origin or scaling factor.
+    var origin: f64 = 0;
     for (0..len) |i| {
         const x = if (by_row) m.counts[i * 2] else m.counts[i];
         const y = if (by_row) m.counts[i * 2 + 1] else m.counts[m.cols + i];
-        successes += x;
-        weighted += (x + y) * score(scores, i);
+        if (x + y > 0) {
+            origin = score(scores, i);
+            break;
+        }
     }
-    const mean = weighted / n;
+    var halve = false;
+    for (0..len) |i| {
+        const x = if (by_row) m.counts[i * 2] else m.counts[i];
+        const y = if (by_row) m.counts[i * 2 + 1] else m.counts[m.cols + i];
+        if (x + y > 0 and !std.math.isFinite(score(scores, i) - origin)) halve = true;
+    }
+    var scale: f64 = 0;
+    for (0..len) |i| {
+        const x = if (by_row) m.counts[i * 2] else m.counts[i];
+        const y = if (by_row) m.counts[i * 2 + 1] else m.counts[m.cols + i];
+        if (x + y > 0) scale = @max(scale, @abs(trendCenteredScore(score(scores, i), origin, halve)));
+    }
+    if (scale == 0) return null;
+    var successes: f64 = 0;
+    var failures: f64 = 0;
+    var mean: f64 = 0;
+    for (0..len) |i| {
+        const x = if (by_row) m.counts[i * 2] else m.counts[i];
+        const y = if (by_row) m.counts[i * 2 + 1] else m.counts[m.cols + i];
+        if (x + y == 0) continue;
+        successes += x;
+        failures += y;
+        mean += ((x + y) / n) * (trendCenteredScore(score(scores, i), origin, halve) / scale);
+    }
     var numerator: f64 = 0;
     var ss: f64 = 0;
     for (0..len) |i| {
         const x = if (by_row) m.counts[i * 2] else m.counts[i];
         const y = if (by_row) m.counts[i * 2 + 1] else m.counts[m.cols + i];
-        const delta = score(scores, i) - mean;
-        numerator += x * delta;
-        ss += (x + y) * sq(delta);
+        if (x + y == 0) continue;
+        const delta = trendCenteredScore(score(scores, i), origin, halve) / scale - mean;
+        // sum(margin*centered_score)=0, so the minority response gives
+        // the same numerator with opposite sign while avoiding cancellation
+        // of nearly equal majority fractions (e.g. 1e20 versus one failure).
+        numerator += (if (successes <= failures) x / n else -y / n) * delta;
+        ss += ((x + y) / n) * sq(delta);
     }
-    const variance = (successes / n) * (1 - successes / n) * ss;
+    // Compute both response fractions directly, preserving rare failures
+    // when successes/n rounds to 1. The normalized counts also prevent
+    // weighted sums from overflowing when the finite total is very large.
+    const variance = (successes / n) * (failures / n) * ss;
     if (variance <= 0) return null;
-    const z = numerator / @sqrt(variance);
+    const z = @sqrt(n) * numerator / @sqrt(variance);
     return normal(z, z);
+}
+
+fn trendCenteredScore(value: f64, origin: f64, halve: bool) f64 {
+    // Only opposite extreme finite scores require halving before subtraction.
+    return if (halve) value * 0.5 - origin * 0.5 else value - origin;
 }
 
 /// Unstandardized J, suitable for EXACT JT. Scores do not change ordered pairs.
@@ -99,33 +148,120 @@ pub fn jonckheereStatistic(m: Matrix) Error!f64 {
     };
     return j;
 }
+
+/// Concordant minus discordant observation pairs. On return above holds
+/// the column margins. The accumulator also determines product precision.
+pub fn concordanceSurplus(comptime Wide: type, counts: anytype, columns: usize, above: []Wide) Wide {
+    @memset(above, 0);
+    var surplus: Wide = 0;
+    var above_total: Wide = 0;
+    for (0..counts.len / columns) |i| {
+        var left: Wide = 0;
+        var row_total: Wide = 0;
+        for (counts[i * columns ..][0..columns], 0..) |x, j| {
+            const right = above_total - left - above[j];
+            surplus += @as(Wide, x) * (left - right);
+            left += above[j];
+            above[j] += x;
+            row_total += x;
+        }
+        above_total += row_total;
+    }
+    return surplus;
+}
+
+const RankMoments = struct { squares: f128, triples: f128 };
+fn rankMoments(margin: []const f128, n: f128) RankMoments {
+    var before: f128 = 0;
+    var pairs: f128 = 0;
+    var m = RankMoments{ .squares = 0, .triples = 0 };
+    for (margin) |x| {
+        const balance = 2 * before + x - n;
+        m.squares += x * balance * balance;
+        m.triples += x * pairs;
+        pairs += x * before;
+        before += x;
+    }
+    return m;
+}
+
+fn jtVariance(rows: []const f128, cols: []const f128, n: f128) f128 {
+    if (n <= 2) {
+        // The published formula omits its third-order term at these totals.
+        // Fractional frequency weights can still span several categories.
+        var a = n * (n - 1) * (2 * n + 5);
+        var products: [2]f128 = @splat(0);
+        for ([_][]const f128{ rows, cols }, &products) |margin, *sum| {
+            for (margin) |x| {
+                sum.* += x * (x - 1);
+                a -= x * (x - 1) * (2 * x + 5);
+            }
+        }
+        return a / 72 + products[0] * products[1] / (8 * n * (n - 1));
+    }
+    // The tie-corrected J variance rearranges into two nonnegative terms.
+    // Q is the sum of squared centered doubled midranks, T the number of
+    // triples drawn from three different levels of the corresponding margin.
+    const r = rankMoments(rows, n);
+    const c = rankMoments(cols, n);
+    return (r.squares * c.squares / 4 + r.triples * c.triples / (2 * (n - 2))) / (n * n * (n - 1));
+}
+
 pub fn jonckheere(a: std.mem.Allocator, m: Matrix) Error!?Normal {
-    const n = try validate(m);
-    if (n <= 1 or m.rows < 2 or m.cols < 2) return null;
-    const totals = try margins(a, m);
-    defer a.free(totals.rows);
-    defer a.free(totals.cols);
-    var aa = n * (n - 1) * (2 * n + 5);
-    var r2: f64 = 0;
-    var c2: f64 = 0;
-    var r3: f64 = 0;
-    var c3: f64 = 0;
-    var mean = n * n;
-    for (totals.rows) |x| {
-        aa -= x * (x - 1) * (2 * x + 5);
-        r2 += x * (x - 1);
-        r3 += x * (x - 1) * (x - 2);
-        mean -= x * x;
+    if (try validate(m) <= 1 or m.rows < 2 or m.cols < 2) return null;
+    const rows = try a.alloc(f128, m.rows);
+    defer a.free(rows);
+    const cols = try a.alloc(f128, m.cols);
+    defer a.free(cols);
+    @memset(rows, 0);
+    var n: f128 = 0;
+    for (m.counts, 0..) |x, k| {
+        rows[k / m.cols] += x;
+        n += x;
     }
-    for (totals.cols) |x| {
-        aa -= x * (x - 1) * (2 * x + 5);
-        c2 += x * (x - 1);
-        c3 += x * (x - 1) * (x - 2);
-    }
-    const variance = aa / 72 + r2 * c2 / (8 * n * (n - 1)) + (if (n > 2) r3 * c3 / (36 * n * (n - 1) * (n - 2)) else 0);
+    const surplus = concordanceSurplus(f128, m.counts, m.cols, cols);
+    const variance = jtVariance(rows, cols, n);
     if (variance <= 0) return null;
     const j = try jonckheereStatistic(m);
-    return normal(j, (j - mean / 4) / @sqrt(variance));
+    return normal(j, @floatCast(surplus / (2 * @sqrt(variance))));
+}
+
+test "Jonckheere statistic retains signed departures and the fixed-margin permutation variance" {
+    const t = std.testing;
+    const m = Matrix{ .rows = 2, .cols = 3, .counts = &.{ 0, 2, 0, 1_000_000_000, 999_999_998, 1_000_000_001 } };
+    // The six top-row allocations have multiplicities C(c,2) or c_i*c_j.
+    // Their weighted mean and variance give this Z without a normal approximation.
+    const pos = (try jonckheere(t.allocator, m)).?;
+    try t.expectApproxEqRel(@as(f64, 8.660254036401011e-10), pos.z, 2e-15);
+    const reverse = (try jonckheere(t.allocator, .{ .rows = 2, .cols = 3, .counts = &.{ 0, 2, 0, 1_000_000_001, 999_999_998, 1_000_000_000 } })).?;
+    try t.expectEqual(-pos.z, reverse.z);
+    const fractional = (try jonckheere(t.allocator, .{ .rows = 2, .cols = 2, .counts = &.{ 0.5, 0.25, 0.25, 0.5 } })).?;
+    try t.expectApproxEqRel(@as(f64, 0.09375) / @sqrt(@as(f64, 67.0 / 384.0)), fractional.z, 2e-15);
+}
+
+test "STAT-FREQ-013 JT minimal sample ties and undefined variance" {
+    // S154 physical pp.3214-3216. Two observations in distinct groups and
+    // response categories have J in {0,1}, E(J)=1/2 and Var(J)=1/4.
+    // Phi(-1) is the independent normal integral 0.15865525393145705.
+    const t = std.testing;
+    for ([_][4]f64{ .{ 1, 0, 0, 1 }, .{ 0, 1, 1, 0 } }, [_]f64{ 1, -1 }) |counts, sign| {
+        const result = (try jonckheere(t.allocator, .{ .rows = 2, .cols = 2, .counts = &counts })).?;
+        try t.expectEqual(sign, result.z);
+        try t.expectEqual((sign + 1) / 2, result.statistic);
+        try t.expectApproxEqAbs(@as(f64, 0.15865525393145705), result.p_one, 2e-15);
+        try t.expectApproxEqAbs(@as(f64, 0.31731050786291410), result.p_two, 4e-15);
+    }
+    // Constant responses or one occupied group have no permutation variance.
+    // Empty and singleton samples likewise cannot define standardized J.
+    for ([_][4]f64{ .{ 2, 0, 3, 0 }, .{ 2, 3, 0, 0 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 1 } }) |counts| {
+        try t.expect(try jonckheere(t.allocator, .{ .rows = 2, .cols = 2, .counts = &counts }) == null);
+    }
+    // Balanced ties give J=E(J), Z=0 and exact standard-normal tail limits.
+    const central = (try jonckheere(t.allocator, .{ .rows = 2, .cols = 2, .counts = &.{ 1, 1, 1, 1 } })).?;
+    try t.expectEqual(@as(f64, 2), central.statistic);
+    try t.expectEqual(@as(f64, 0), central.z);
+    try t.expectEqual(@as(f64, 0.5), central.p_one);
+    try t.expectEqual(@as(f64, 1), central.p_two);
 }
 
 pub fn mcnemar(m: Matrix, null_ratio: f64) Error!?Chi {
@@ -168,6 +304,15 @@ pub const Estimate = struct { value: f64, variance: f64, lower: f64, upper: f64 
 fn estimate(value: f64, variance: f64, alpha: f64) Estimate {
     const d = -fns.distQuantile(.normal, alpha / 2, &.{}).? * @sqrt(@max(0, variance));
     return .{ .value = value, .variance = @max(0, variance), .lower = value - d, .upper = value + d };
+}
+/// As `estimate`, with the limits kept within [-1, 1]: SAS 9.4 M9 does so for
+/// the kappa, weighted kappa, PABAK and AC1 coefficients of a table (listing
+/// and OUTPUT data set), not for the overall kappa across strata.
+fn agreementEstimate(value: f64, variance: f64, alpha: f64) Estimate {
+    var e = estimate(value, variance, alpha);
+    e.lower = @max(-1, e.lower);
+    e.upper = @min(1, e.upper);
+    return e;
 }
 pub const KappaWeight = enum { simple, cicchetti_allison, fleiss_cohen };
 pub const AgreementWeights = struct { values: []f64, valid: bool };
@@ -242,7 +387,7 @@ pub fn kappa(a: std.mem.Allocator, m: Matrix, kind: KappaWeight, alpha: f64, nul
     v = @max(0, v - sq(kap - pe * (1 - kap))) / (n * sq(1 - pe));
     v0 = @max(0, v0 - pe * pe) / (n * sq(1 - pe));
     const test_variance = if (null_value == 0) v0 else v;
-    return .{ .coefficient = estimate(kap, v, alpha), .null_variance = v0, .test_result = if (test_variance > 0) normal(kap, (kap - null_value) / @sqrt(test_variance)) else null, .observed = po, .expected = pe };
+    return .{ .coefficient = agreementEstimate(kap, v, alpha), .null_variance = v0, .test_result = if (test_variance > 0) normal(kap, (kap - null_value) / @sqrt(test_variance)) else null, .observed = po, .expected = pe };
 }
 
 pub const Pooled = struct { coefficient: Estimate, homogeneity: ?Chi, strata: usize };
@@ -550,8 +695,7 @@ fn mixtureTail(q: f64, n: usize) f64 {
 }
 
 test "stratified asymmetric SAS trend JT symmetry and kappa" {
-    // SAS/STAT pp.209–217. Independent oracle: kernels.sas, command:
-    // /Users/thomas/sas/bin/sasrun /tmp/opensas-stat-batch2/FEAT-freq-stratified/kernels.sas -f text -o /tmp/opensas-stat-batch2/FEAT-freq-stratified/kernels.txt -l /tmp/opensas-stat-batch2/FEAT-freq-stratified/kernels.log
+    // SAS/STAT pp.209–217. SAS 9.4 reference: kernels.sas.
     // SAS prints four decimals; tolerance is half a printed unit, not fitted.
     const a = std.testing.allocator;
     const m: Matrix = .{ .rows = 3, .cols = 3, .counts = &.{ 18, 3, 1, 7, 12, 4, 2, 9, 24 } };
@@ -682,8 +826,8 @@ pub fn agreementDetails(a: std.mem.Allocator, m: Matrix, alpha: f64) Error!?Agre
         .bn = if (pe > 0) diagonal_sq / pe else null,
         .prevalence = if (m.rows == 2) @abs(m.counts[0] - m.counts[3]) / n else null,
         .bias = if (m.rows == 2) @abs(m.counts[1] - m.counts[2]) / n else null,
-        .pabak = estimate((po - 1 / r) / (1 - 1 / r), sq(r / (r - 1)) * po * (1 - po) / n, alpha),
-        .ac1 = if (ac_expected < 1) estimate(ac, @max(0, gradient_sq - sq(mean_gradient)) / n, alpha) else null,
+        .pabak = agreementEstimate((po - 1 / r) / (1 - 1 / r), sq(r / (r - 1)) * po * (1 - po) / n, alpha),
+        .ac1 = if (ac_expected < 1) agreementEstimate(ac, @max(0, gradient_sq - sq(mean_gradient)) / n, alpha) else null,
     };
 }
 
@@ -925,8 +1069,7 @@ test "stratified sparse Cochran patterns preserve all binary dimensions" {
 }
 
 test "stratified pooled kappa excludes zero variance according to SAS" {
-    // pooled_edges.sas and kappa_zero.sas, SAS/STAT pp218–219. Independent:
-    // /Users/thomas/sas/bin/sasrun /tmp/opensas-stat-batch2/FEAT-freq-stratified/kappa_zero.sas -f text -o /tmp/opensas-stat-batch2/FEAT-freq-stratified/kappa_zero.txt -l /tmp/opensas-stat-batch2/FEAT-freq-stratified/kappa_zero.log
+    // pooled_edges.sas and kappa_zero.sas, SAS/STAT pp218–219. SAS 9.4 reference.
     const a = std.testing.allocator;
     const perfect = (try kappa(a, .{ .rows = 2, .cols = 2, .counts = &.{ 9, 0, 0, 6 } }, .simple, 0.05, 0)).?.coefficient;
     const other = (try kappa(a, .{ .rows = 2, .cols = 2, .counts = &.{ 6, 16, 2, 4 } }, .simple, 0.05, 0)).?.coefficient;
@@ -1024,4 +1167,43 @@ test "stratified descending CA keeps signed span and FC remains valid" {
     try std.testing.expect(fc.valid);
     try std.testing.expectEqualSlices(f64, &.{ 1, 0.75, 0, 0.75, 1, 0.75, 0, 0.75, 1 }, fc.values);
     try std.testing.expectApproxEqAbs(@as(f64, 0.6885), (try kappa(a, m, .fleiss_cohen, 0.05, 0)).?.coefficient.value, 0.00005);
+}
+
+test "FREQ012 trend is invariant to finite affine explanatory score transforms" {
+    // Three groups of size2, first-column counts0,1,2: centered numerator2,
+    // pooled p=1/2 and weighted score SS=4, hence Z=2 exactly (S154 p.3213).
+    const counts = [_]f64{ 0, 2, 1, 1, 2, 0 };
+    for ([_][3]f64{ .{ 0, 1, 2 }, .{ 1e200, 2e200, 3e200 }, .{ 1e-200, 2e-200, 3e-200 }, .{ -1e308, 0, 1e308 } }) |scores| {
+        const result = try trend(.{ .rows = 3, .cols = 2, .counts = &counts, .row_scores = &scores });
+        try std.testing.expect(result != null);
+        try std.testing.expectApproxEqAbs(@as(f64, 2), result.?.z, 2e-13);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0227501319481792072), result.?.p_one, 2e-15);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0455002638963584144), result.?.p_two, 4e-15);
+    }
+}
+
+test "FREQ012 pain example exact rational statistic survives large score offset" {
+    // Independent rational evaluation of S154 Example47.8:
+    // N=161, mean score=321/161, numerator=-6660/161,
+    // weighted SS=51680/161 and Z²=29755215/1295876.
+    const counts = [_]f64{ 26, 26, 23, 18, 9, 6, 7, 9, 14, 23 };
+    const expected = -@sqrt(@as(f64, 29755215.0 / 1295876.0));
+    for ([_][5]f64{ .{ 0, 1, 2, 3, 4 }, .{ 1e15, 1e15 + 1, 1e15 + 2, 1e15 + 3, 1e15 + 4 } }) |scores| {
+        const result = (try trend(.{ .rows = 2, .cols = 5, .counts = &counts, .col_scores = &scores })).?;
+        try std.testing.expectApproxEqAbs(expected, result.z, 2e-13);
+    }
+}
+
+test "FREQ012 trend ignores empty score levels and preserves rare response reversal" {
+    const empty = (try trend(.{ .rows = 4, .cols = 2, .counts = &.{ 0, 0, 0, 2, 1, 1, 2, 0 }, .row_scores = &.{ 1e308, 0, 1, 2 } })).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 2), empty.z, 2e-13);
+    const rare = (try trend(.{ .rows = 2, .cols = 2, .counts = &.{ 1, 1e20, 2, 1e20 } })).?;
+    const reverse = (try trend(.{ .rows = 2, .cols = 2, .counts = &.{ 1e20, 1, 1e20, 2 } })).?;
+    // At this scale the O(1e-20) corrections are below f64 precision;
+    // centered numerator=1/2, variance=3/4 gives Z=1/sqrt(3).
+    try std.testing.expectApproxEqAbs(1 / @sqrt(@as(f64, 3)), rare.z, 2e-13);
+    try std.testing.expectApproxEqAbs(-rare.z, reverse.z, 2e-13);
+    try std.testing.expectApproxEqAbs(rare.p_two, reverse.p_two, 2e-14);
+    try std.testing.expectEqual(@as(?Normal, null), try trend(.{ .rows = 3, .cols = 2, .counts = &.{ 0, 2, 1, 1, 2, 0 }, .row_scores = &.{ 7, 7, 7 } }));
+    try std.testing.expectEqual(@as(?Normal, null), try trend(.{ .rows = 3, .cols = 2, .counts = &.{ 0, 2, 0, 2, 0, 2 } }));
 }

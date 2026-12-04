@@ -1,6 +1,6 @@
 /* A pattern given as text uses up an id number (so PRXPARSE's ids are the
    numbers they always were), but that number names no pattern: using it is
-   an ERROR that stops the step (D-031).
+   an ERROR that stops the step (D-036).
    expect-rc: 1 */
 data _null_;
   p0 = prxmatch('/z/', 'xyz');

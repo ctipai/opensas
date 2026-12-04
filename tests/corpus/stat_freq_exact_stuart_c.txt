@@ -1,0 +1,5 @@
+# corpus assertions
+row One-sided Pr >= t 0.0429
+row Two-sided Pr >= | t | 0.0857
+row-count 1 One-sided Pr >= t {any}
+row-count 1 Two-sided Pr >= | t | {any}

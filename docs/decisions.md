@@ -4,6 +4,10 @@ Grep this before touching a shared file. Manager appends when a reconcile
 settles something; devs may propose but the manager merges. Violating one of
 these caused real regressions (see D-001).
 
+Only project-wide decisions belong here. A rule that concerns one PROC or one
+function is written as a comment next to the code that implements it (module
+header or function comment), with its guard and its check.
+
 - D-001 `writeCsv` (io.zig) is SHARED by PROC EXPORT and the libname TARGET
   engine — scope any behavior change to the caller, never the shared writer
   (BUG-csvregress broke 18 programs by editing the writer for one caller).
@@ -103,13 +107,24 @@ these caused real regressions (see D-001).
   these stop reading as debt forever). Two separate rulings, one entry:
   (a) **INERTNESS, SETTLED, NOT DEBT.** `X 'command';` parses and does NOT run
   the OS command, and an `ODS <destination>` statement is accepted as a listing
-  no-op (opensas renders ONE output stream; ODS SELECT/EXCLUDE/TRACE stay LOUD
-  by name). ODS OUTPUT is typed capture whose allowlist lives in `src/ods.zig`
-  — not in this decision — and grows with landed, SAS-aligned producers; unknown
-  names stay loud. This does not change destination rendering or claim
-  FEAT-base-stat-results. Neither inert form is an unimplemented gap waiting
-  for a dev — both are deliberate, and `docs/sas9.4.ebnf` deliberately withholds
-  `(* opensas *)` from `x_stmt`/`ods_stmt` to say so. Do not "finish" them.
+  no-op for alternate destinations (opensas renders ONE output stream).
+  ODS LISTING can be closed and reopened. Overall and LISTING-specific SELECT
+  and EXCLUDE lists route implemented, named procedure objects. TRACE ON/OFF
+  reports producer-supplied identities and BY paths for CORR and UNIVARIATE.
+  The ODS OUTPUT registry in `src/ods.zig` defines which typed datasets a
+  procedure can produce. An unmatched output name gives a warning and leaves
+  the target dataset uncreated. A documented statistical object that still
+  lacks a producer gives a gap diagnostic. The remaining output coverage is
+  tracked in FEAT-base-stat-results. The grammar in `docs/sas9.4.ebnf`
+  documents the supported ODS forms and marks the X command as parsed and inert.
+  Native statistical graphics are a separate file output. The CLI writes SVG
+  for supported plot requests when a graphics directory or ODS Graphics is
+  explicitly enabled. ODS GRAPHICS OFF suppresses that output. An explicit
+  CLI directory takes precedence over LISTING GPATH. Native graphs honor the
+  listing selection and emit their own TRACE identities, including BY and table
+  paths. Numerical ODS OUTPUT capture stays independent of graph selection.
+  Embedded interpreters supply their own plot consumer. Destination rendering
+  is a separate facility.
   (b) **BUT INERT MUST NOT MEAN SILENT.** `isInertGlobalKw`'s doc-comment
   justifies the whole set as *"Real SAS global statements a batch interpreter
   cannot observe"*. That justification is TRUE for RUN/QUIT, GOPTIONS, SASFILE,
@@ -462,7 +477,47 @@ these caused real regressions (see D-001).
   extract shared numerical/modeling helpers as needed. Create files as features
   land, not as empty placeholders.
   Why: keep procedures maintainable while sharing algorithms.
-- D-030 A failed allocation ends the run: one line `ERROR: OutOfMemory`, exit 2.
+- D-030 **DISPLAYED NUMBERS ROUND A VALUE JUST BELOW A DECIMAL TIE UP**
+  (FEAT-base-stat-results; SAS 9.4 M9 reverses BUG-wdroundtie, which rounded
+  the exact stored double: `put(2.675,8.2)` is 2.68, not 2.67), in w.d, COMMA,
+  DOLLAR, Z and BEST alike. Rule, measurement and the known d > 0 exception
+  (`ponytail:`): comment of format.zig `scaledRoundExact`.
+  Check: format.zig test "w.d and BEST round a double just below a decimal tie
+  up"; tests/corpus/fmt_round_below_tie.sas.
+- D-031 **PROC PRINT OF A DATA SET WITH NO OBSERVATIONS PRINTS NOTHING**
+  (FEAT-base-stat-results; reverses the "tick155 0-obs" habit of printing the
+  bare column header). SAS 9.4 M9: no title, no header, with or without NOOBS,
+  and `NOTE: No observations in data set WORK.E.` in the log. A misspelled
+  VAR/ID/SUM name is still an ERROR. [files: src/main.zig]
+  Check: tests/corpus/print_0obs_sum.sas, po_sort_empty.sas,
+  supplemental/stat_results_univ_empty_output.sas.
+- D-032 **ONE SAS CALENDAR (src/calendar.zig): GREGORIAN, WITHOUT 29 FEBRUARY
+  IN 4000, 8000, 12000, 16000 AND 20000** (BUG-leap4000; measured on SAS 9.4
+  M9). functions.zig, format.zig, io.zig and eval.zig all call calendar.zig.
+  Do NOT add another conversion. Kept as SAS has it: YRDIF and DATDIF on the
+  ACT bases count plain Gregorian days (4000 is a leap year).
+  Check: calendar.zig test; tests/corpus/date_leap4000.sas.
+- D-033 **A RESULT THAT MAY DIFFER FROM SAS 9.4: FIX IT, OR WARN, OR RECORD THE
+  ACCEPTED DIFFERENCE NEXT TO ITS CODE** (user rulings). A completely wrong
+  result must be fixed. A small deviation may ship when the step logs a
+  WARNING ending "the estimates may differ from SAS 9.4."; values, listing and
+  rc stay as computed. A difference the user accepted, with or without that
+  warning, is recorded in a comment next to its code (what differs, how much,
+  the ruling, the "do not tune" guard), never as a program in
+  tests/corpus/pending/: that directory holds only cases that must still be
+  fixed, and a fixed one moves to supplemental/. Never tune a constant, a
+  tolerance or a starting value to one sample to hide a difference or silence
+  the warning; replace an inferred rule only with measured SAS behaviour.
+- D-034 **AFTER A STEP ERROR THE SKIPPING IS WIDER THAN THE MANUAL'S SYNTAX CHECK
+  MODE, ON PURPOSE** (user ruling; extends D-024). Language Reference: Concepts
+  ch. 8 (pp. 177-178) lets PROC DATASETS and PROC CONTENTS still run in syntax
+  check mode, and says an error inside DATA _NULL_ does not enter the mode, so
+  later steps run. opensas skips every later step in both cases, as in D-024:
+  a step that fails must not be followed by steps that build on its missing
+  output and look like normal results. `options nosyntaxcheck;` is the way to
+  keep going. The reference SAS server used for comparisons is not batch mode:
+  never use it to settle a difference of this kind.
+- D-035 A failed allocation ends the run: one line `ERROR: OutOfMemory`, exit 2.
   [area: runtime] [files: src/oom.zig, src/main.zig]
   Rule:  every allocator comes from `src/oom.zig`, which wraps its backing
          allocator so a failed allocation calls the CLI's handler at once: it
@@ -485,7 +540,7 @@ these caused real regressions (see D-001).
   Why:   a value computed without the memory it needed is a wrong value that
          exits 0; the language gives a program no way to see the failure.
   Check: `zig build oom -Doptimize=ReleaseFast` (tests/oom/oom_test.py, Linux).
-- D-031 A PRX id is valid only in the step whose PRXPARSE gave it, or, made in
+- D-036 A PRX id is valid only in the step whose PRXPARSE gave it, or, made in
   open code, for the whole run.
   [area: functions] [files: src/prx.zig, src/functions.zig, src/exec.zig, src/macro.zig]
   Rule:  a PRX function or CALL routine given a numeric id that no PRXPARSE

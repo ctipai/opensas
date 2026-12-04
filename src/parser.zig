@@ -242,6 +242,7 @@ pub const Parser = struct {
         // Expand the general `of` operator (`sum(of x1-x3)`, `mean(of a b c)`)
         // into a comma-separated argument list.
         self.p.toks = try expandOf(self.p.arena, self.p.toks, self.p.diags);
+        try nameRangeGuard(self.p.toks, self.p.diags, false, &.{ "keep", "drop" });
         // Rewrite `vlabel(x)` → `vlabelx("x")` (and vname/vformat/vvalue) so the
         // variable's NAME reaches the function (the evaluator passes only its value).
         self.p.toks = try rewriteVMeta(self.p.arena, self.p.toks);
@@ -576,6 +577,7 @@ pub const Parser = struct {
     fn parseAttrib(self: *Parser) Error!ast.Stmt {
         _ = self.p.advance(); // attrib
         var fmts: std.ArrayList(ast.FormatItem) = .empty;
+        var len_names: std.ArrayList([]const u8) = .empty; // STAT-PDVORDER-001
         while (self.p.check(.name)) {
             var names: std.ArrayList([]const u8) = .empty;
             while (self.p.check(.name) and self.tokAt(1).tag != .eq)
@@ -586,6 +588,11 @@ pub const Parser = struct {
                 const opt = opt_tok.text;
                 _ = self.p.advance(); // '='
                 if (eqi(opt, "length")) {
+                    try len_names.appendSlice(self.p.arena, names.items);
+                    // STAT-PDVORDER-001: a \x02 item marks the LENGTH= position
+                    // when this ATTRIB also yields a `.format` node (exec's
+                    // declare walk seeds the decl there; scan() skips it).
+                    for (names.items) |nm| try fmts.append(self.p.arena, .{ .name = nm, .fmt = "\x02" });
                     const is_char = self.p.eat(.dollar);
                     // `length=$11.` — the customary SAS trailing dot (and the
                     // macro-built `$40..` double dot) must not drop the width:
@@ -616,6 +623,11 @@ pub const Parser = struct {
             }
         }
         _ = try self.p.expect(.semicolon, "';' after attrib");
+        // STAT-PDVORDER-001: a length-only ATTRIB carries its position as
+        // `.length_pos`; one that also has format=/informat=/label= stays a
+        // `.format` node whose \x02 items mark the LENGTH= positions.
+        if (fmts.items.len == len_names.items.len and len_names.items.len > 0)
+            return .{ .length_pos = try len_names.toOwnedSlice(self.p.arena) };
         if (fmts.items.len > 0) return .{ .format = try fmts.toOwnedSlice(self.p.arena) };
         return .{ .drop = &[_][]const u8{} }; // length-only → inert (effect in char_lens)
     }
@@ -852,6 +864,13 @@ pub const Parser = struct {
             _ = try self.p.expect(.semicolon, "';'");
             return .{ .substr_assign = .{ .target = v, .pos = pos, .len = len, .value = value } };
         }
+        // BUG-arraynameassign: an array name without a subscript is not a
+        // variable. SAS 9.4: `array r[3] r1-r3; r = 1;` is
+        // "ERROR: Illegal reference to the array r." and the step does not
+        // run; opensas used to create a variable `r` silently. (`do over r;`
+        // bodies were already rewritten to subscripted references.)
+        if (!self.p.check(.lbrace) and !self.p.check(.lparen) and self.p.lookupArray(target) != null)
+            return self.p.diags.fail(error.ParseError, self.p.peek().line, "Illegal reference to the array {s}.", .{target});
         // Sum statement `var + expr;` — an accumulator. Desugar to
         // `var = sum(var, expr)` (sum() treats a missing addend as 0) and record
         // `var` so parseProgram prepends `retain var 0;`.
@@ -933,8 +952,13 @@ pub const Parser = struct {
             _ = try self.p.expect(.semicolon, "';' after _new_ hash()/hiter()");
             return .{ .hash_decl = .{ .name = target, .args = args } };
         }
+        const value_line = self.p.peek().line;
         var value = try self.p.parseExpr();
         _ = try self.p.expect(.semicolon, "';'");
+        // The same rule on the right-hand side: `x = r;` and `x = r + 1;` are
+        // the SAS ERROR too (BUG-arraynameassign).
+        if (self.bareArrayName(value)) |an|
+            return self.p.diags.fail(error.ParseError, value_line, "Illegal reference to the array {s}.", .{an});
         // A `length v $ n;` variable truncates every char assignment to n bytes.
         // Desugar to `__assignc(rhs, n)` (functions.zig) — char truncates like
         // substr(rhs,1,n) did, but a NUMERIC rhs renders BESTn. right-justified
@@ -969,6 +993,12 @@ pub const Parser = struct {
     /// truncation only — SAS also blank-pads a short value to n (put trims it).
     fn parseLength(self: *Parser) Error!ast.Stmt {
         const kw = self.p.advance(); // length
+        var all_names: std.ArrayList([]const u8) = .empty; // STAT-PDVORDER-001
+        // STAT-PDVORDER-001: `length default=n;` (the default numeric length of
+        // new variables) is valid SAS 9.4 that opensas does not model — a gap,
+        // rc 2, instead of the old misleading "expected ';'" user ERROR.
+        if (self.atKw("default") and self.tokAt(1).tag == .eq)
+            return failGap(self.p.diags, kw.line, "LENGTH DEFAULT= (default numeric length of new variables) is not supported", .{});
         // `length v1 v2 … $ n  w1 … m;` — each group is a *list* of variables
         // sharing one `$`/length spec. The `$` and length come after the whole
         // list, so collect every name first, then apply the length to all of them
@@ -988,6 +1018,7 @@ pub const Parser = struct {
                     try expandRange(self.p.arena, &group, name, last.text);
                 } else try group.append(self.p.arena, name);
             }
+            try all_names.appendSlice(self.p.arena, group.items);
             const is_char = self.p.eat(.dollar);
             const len = self.lengthNumber(); // `$4` or dotted `$4.`
             try self.checkDeclLen(is_char, len, group.items[0], kw.line);
@@ -996,7 +1027,10 @@ pub const Parser = struct {
             };
         }
         _ = try self.p.expect(.semicolon, "';' after length");
-        return .{ .drop = &[_][]const u8{} }; // no-op statement (effect recorded above)
+        // STAT-PDVORDER-001: inert at run time, but carries the statement's
+        // POSITION — exec's declare walk seeds these names' LENGTH declarations
+        // here (SAS 9.4: `x=1; length q 8; y=2; q=3;` -> x q y).
+        return .{ .length_pos = try all_names.toOwnedSlice(self.p.arena) };
     }
 
     /// A LENGTH width number, tolerant of the SAS trailing dot: `11`, `11.`
@@ -1469,7 +1503,9 @@ pub const Parser = struct {
                 while (!self.p.check(.rparen) and !self.p.check(.eof)) {
                     if (self.p.eat(.comma)) continue;
                     const val_line = self.p.peek().line;
-                    const v = try self.p.parseExpr();
+                    const v = try self.p.parseInitValue();
+                    if (self.initValueContinues())
+                        return self.p.diags.fail(error.ParseError, val_line, "An expression is not a valid initial value in the RETAIN statement; RETAIN initial values must be constants.", .{});
                     // CONSTANTS ONLY, same hole and same rule as the ARRAY list
                     // (GH#81): `retain x (a);` with `a=5` used to give `x=.` at rc 0.
                     // The BARE form below never had the hole — its `is_val` gate
@@ -1790,6 +1826,7 @@ pub const Parser = struct {
         var elems: std.ArrayList([]const u8) = .empty;
         var temporary = false;
         var special: ?ast.SpecialArr = null;
+        var range_spec: ?[]const u8 = null;
         if (self.p.check(.name) and eqi(self.p.peek().text, "_temporary_")) {
             // anonymous members: <name>{1..dim}, referenced only by subscript
             temporary = true;
@@ -1804,6 +1841,21 @@ pub const Parser = struct {
             // is a runtime fact). Leave `elems` empty; the kind rides on the decl and
             // every reference, expanded against the live PDV at eval time (GH#48).
             special = specialArrName(self.p.advance().text);
+        } else if (nameRangeAt(self.p.toks, self.p.pos)) |r| {
+            // STAT-NAMERANGE-001: `array q{*} [$] a--b;` (also -numeric-/-character-)
+            // — members frozen at this statement by the declare walk (SAS 9.4:
+            // `x=1; y=2; array q{*} x--y; a=3;` dim 2). Only that verified shape:
+            // an explicit dimension, other members or initial values stay loud.
+            const first = self.p.toks[self.p.pos].text;
+            const last = self.p.toks[self.p.pos + r.len - 1].text;
+            const after = self.p.pos + r.len;
+            if (!inferred or after >= self.p.toks.len or self.p.toks[after].tag != .semicolon) {
+                diag.markGap();
+                return self.p.diags.fail(error.ParseError, dim_line, "ARRAY {s}: a name range list is supported by opensas only as the sole member list of a {{*}} array without initial values", .{name});
+            }
+            self.p.pos = after;
+            special = if (eqi(r.kind, "numeric")) .numeric else if (eqi(r.kind, "character")) .character else .all;
+            range_spec = try std.fmt.allocPrint(self.p.arena, "{s}\x00{s}\x00{s}", .{ first, last, r.kind });
         } else {
             while (self.p.check(.name)) {
                 const first = self.p.advance().text;
@@ -1839,7 +1891,9 @@ pub const Parser = struct {
                     _ = self.p.advance(); // the '*'
                 }
                 const val_line = self.p.peek().line;
-                var val = try self.p.parseExpr();
+                const val = try self.p.parseInitValue();
+                if (self.initValueContinues())
+                    return self.p.diags.fail(error.ParseError, val_line, "An expression is not a valid initial value for the array {s}; ARRAY initial values must be constants.", .{name});
                 // CONSTANTS ONLY (GH#81) — checked BEFORE the `$len` desugar below,
                 // which would otherwise wrap the node in a call and hide what it was.
                 // This also gives `array v[2] (1+1 2*3);` an honest diagnostic: the
@@ -1847,12 +1901,9 @@ pub const Parser = struct {
                 // arity error the `n*value` repeat rule produced downstream.
                 if (try self.badInitValue(val)) |what|
                     return self.p.diags.fail(error.ParseError, val_line, "{s} is not a valid initial value for the array {s}; ARRAY initial values must be constants.", .{ what, name });
-                // An explicit `$len` is authoritative: an init constant longer than
-                // it is TRUNCATED (and a shorter one padded) to the declared length,
-                // exactly like an assignment through the array (BUG-arraycharinitlen).
-                // Without a `$len` the length is inferred from the constants — leave
-                // them raw. Reuses the assignment desugar so init and assignment agree.
-                if (is_char and char_len > 0) val = try self.truncate(val, char_len);
+                // The element's length (ARRAY `$w`, or the member's own when it
+                // already exists) truncates or pads the constant when the retained
+                // initial value is stored (exec applyRetainInits, GAP-charlenunknown).
                 var c: usize = 0;
                 while (c < count) : (c += 1) try inits.append(self.p.arena, val);
             }
@@ -1871,10 +1922,6 @@ pub const Parser = struct {
         }
         const elements = try elems.toOwnedSlice(self.p.arena);
 
-        // a declared `$ len` truncates assignments to each member, like `length`.
-        if (is_char and char_len > 0)
-            for (elements) |e| try self.char_lens.append(self.p.arena, .{ .name = e, .len = char_len });
-
         _ = try self.p.expect(.semicolon, "';' after array");
 
         // an inferred (`*`) 1-D size is the resolved member count (dim/hbound = it).
@@ -1886,7 +1933,7 @@ pub const Parser = struct {
             if (k >= elements.len) break;
             try self.explicit_init_vars.append(self.p.arena, elements[k]);
         }
-        return .{ .array = .{ .name = name, .elements = elements, .inits = inits_ow, .temporary = temporary, .type = if (is_char) .char else .num, .special = special } };
+        return .{ .array = .{ .name = name, .elements = elements, .inits = inits_ow, .temporary = temporary, .type = if (is_char) .char else .num, .char_len = char_len, .special = special, .range = range_spec } };
     }
 
     fn parsePut(self: *Parser) Error!ast.Stmt {
@@ -1987,6 +2034,23 @@ pub const Parser = struct {
             // a pointer emits just before the format that consumes a var; a
             // format-list of pointers only (no consuming spec) fails loud, since it
             // would never advance a variable.
+            if (t.tag == .lparen) if (nameRangeAt(self.p.toks, self.p.pos + 1)) |r| {
+                // STAT-NAMERANGE-001: `put (x--y) (=);` (SAS 9.4: `x=1 a=5 y=2`,
+                // members at this statement) — one `.named` marker item the
+                // declare walk snapshots into special_snaps. Any other shape
+                // (format lists, more names in the group) stays loud.
+                const at = self.p.pos;
+                const e = at + 1 + r.len;
+                const tk = self.p.toks;
+                if (e + 3 < tk.len and tk[e].tag == .rparen and tk[e + 1].tag == .lparen and tk[e + 2].tag == .eq and tk[e + 3].tag == .rparen) {
+                    const marker = try std.fmt.allocPrint(self.p.arena, "\x03{s}\x00{s}\x00{s}", .{ tk[at + 1].text, tk[at + r.len].text, r.kind });
+                    try items.append(self.p.arena, .{ .named = .{ .name = marker } });
+                    self.p.pos = e + 4;
+                    continue;
+                }
+                diag.markGap();
+                return self.p.diags.fail(error.ParseError, t.line, "put: a name range list is supported by opensas only as (a--b) (=)", .{});
+            };
             if (t.tag == .lparen) {
                 _ = self.p.advance(); // '(' of the variable group
                 var names: std.ArrayList([]const u8) = .empty;
@@ -2093,10 +2157,12 @@ pub const Parser = struct {
                     // search is INPUT-only (Table 2.3), not PUT syntax → user
                     // error, rc 1 — same decision GAP-atexpression-put made for
                     // `@(character-expression)`. Same message either way (D-009).
+                    // GAP-puttrailingat: a trailing `@` holds the output line.
+                    if (self.p.check(.semicolon)) break :blk .hold;
                     if (!self.p.check(.number)) {
-                        if (self.p.check(.name) or self.p.check(.semicolon))
-                            return failGap(self.p.diags, t.line, "put: only an integer @n or @(expression) column pointer is supported — no trailing-@ line hold or @'string' search", .{});
-                        return self.p.diags.fail(error.ParseError, t.line, "put: only an integer @n or @(expression) column pointer is supported — no trailing-@ line hold or @'string' search", .{});
+                        if (self.p.check(.name))
+                            return failGap(self.p.diags, t.line, "put: only an integer @n or @(expression) column pointer is supported — no @variable or @'string' search", .{});
+                        return self.p.diags.fail(error.ParseError, t.line, "put: only an integer @n or @(expression) column pointer is supported — no @variable or @'string' search", .{});
                     }
                     const n = std.fmt.parseInt(usize, self.p.advance().text, 10) catch 0;
                     if (n > max_put_ptr)
@@ -2126,7 +2192,11 @@ pub const Parser = struct {
                         // as a plain `x=` item (FEAT-putarraynamed). `a[*]=` is not
                         // consumed → stays fail-loud like any stray `=`.
                         const named = self.p.eat(.eq);
-                        break :blk .{ .array_elem = .{ .name = t.text, .elements = r.def.elements, .index = r.index, .special = r.def.special, .named = named } };
+                        // An element takes a format like a variable does. It
+                        // used to be read as a separate numeric item, so
+                        // `put r[i] 8.;` printed `2 8` (SAS: `       2`).
+                        const efmt = try self.tryFormatSpec();
+                        break :blk .{ .array_elem = .{ .name = t.text, .elements = r.def.elements, .index = r.index, .special = r.def.special, .named = named, .fmt = efmt } };
                     };
                     // NAMED output (`put x= fmt.`) takes NO modifier: the "PUT
                     // Statement: Named" entry's syntax is `variable=<format.>`
@@ -2153,8 +2223,15 @@ pub const Parser = struct {
                         try format.bestNum(self.p.arena, x);
                     break :blk .{ .literal = s };
                 },
-                // GAP-puthold: trailing `@@` line hold named explicitly.
-                .atat => return failGap(self.p.diags, t.line, "put: trailing @@ (output line hold across iterations) is not supported", .{}),
+                // GAP-puttrailingat: `@@` holds the output line exactly as `@`
+                // does (SAS 9.4: `set a; put n @;` and `put n @@;`
+                // both write the two observations on one line).
+                .atat => blk: {
+                    _ = self.p.advance();
+                    if (!self.p.check(.semicolon))
+                        return self.p.diags.fail(error.ParseError, t.line, "put: @@ must be the last item of the statement", .{});
+                    break :blk .hold;
+                },
                 else => return self.p.diags.fail(error.ParseError, t.line, "unexpected item in put statement", .{}),
             };
             try items.append(self.p.arena, item);
@@ -2331,6 +2408,36 @@ pub const Parser = struct {
     /// empty, rc 0 (GH#81). Same hole in `retain x (a);`. Returns null when `e` is
     /// a legal constant, else the phrase naming what it actually is, for the
     /// diagnostic. A signed literal (`-1`) folds to a constant, so `.neg` rides.
+    /// The first array name `e` uses as if it were a variable, or null. A bare
+    /// name that is itself a function argument is not reported: `dim(r)`,
+    /// `hbound(r)` and friends take the array.
+    fn bareArrayName(self: *Parser, e: *const ast.Expr) ?[]const u8 {
+        return switch (e.*) {
+            .num, .str, .missing => null,
+            .variable => |v| if (self.p.lookupArray(v) != null) v else null,
+            .unary => |u| self.bareArrayName(u.operand),
+            .binary => |b| self.bareArrayName(b.lhs) orelse self.bareArrayName(b.rhs),
+            .array_ref => |r| self.bareArrayName(r.index),
+            .call => |c| blk: {
+                for (c.args) |*arg| {
+                    if (arg.* == .variable) continue;
+                    if (self.bareArrayName(arg)) |n| break :blk n;
+                }
+                break :blk null;
+            },
+        };
+    }
+
+    /// True when an operator other than a sign follows an initial value: the
+    /// value was the start of an expression, which SAS does not accept there.
+    /// `+`/`-` are not operators in the list — they sign the NEXT value.
+    fn initValueContinues(self: *Parser) bool {
+        return switch (self.p.peek().tag) {
+            .star, .slash, .star2, .eq, .ne, .lt, .le, .gt, .ge, .min_op, .max_op, .concat, .amp, .pipe => true,
+            else => false,
+        };
+    }
+
     fn badInitValue(self: *Parser, e: *const ast.Expr) Error!?[]const u8 {
         return switch (e.*) {
             .num, .str, .missing => null,
@@ -2364,12 +2471,31 @@ pub const Parser = struct {
         _ = self.p.advance(); // keyword
         var names: std.ArrayList([]const u8) = .empty;
         while (self.p.check(.name)) {
+            // STAT-NAMERANGE-001: `keep a--y;` / `drop a-numeric-z;` — a name
+            // range over the step's final order of definition (SAS 9.4: `x=1;
+            // keep x--y; a=1; y=2;` keeps x a y), carried as one `\x03first\x00
+            // last\x00kind` marker the executor expands with the special lists.
+            if (vars) if (nameRangeAt(self.p.toks, self.p.pos)) |r| {
+                const first = self.p.toks[self.p.pos].text;
+                const last = self.p.toks[self.p.pos + r.len - 1].text;
+                self.p.pos += r.len;
+                try names.append(self.p.arena, try std.fmt.allocPrint(self.p.arena, "\x03{s}\x00{s}\x00{s}", .{ first, last, r.kind }));
+                continue;
+            };
             const name = self.p.advance().text;
             if (vars and self.p.eat(.colon)) {
                 try names.append(self.p.arena, try std.fmt.allocPrint(self.p.arena, "{s}:", .{name}));
             } else if (vars and self.p.eat(.minus)) {
                 const last = try self.p.expect(.name, "name after '-' in " ++ kw ++ " range");
+                const at = names.items.len;
                 try expandRange(self.p.arena, &names, name, last.text);
+                // STAT-KEEPDROP-001: a KEEP numbered-range member carries a
+                // leading \x05 so the executor knows it was not written
+                // literally (exec.scan strips it; SAS 9.4 `keep x1-x3; drop x2;`
+                // draws no "never been referenced").
+                if (comptime std.mem.eql(u8, kw, "keep")) for (names.items[at..]) |*n| {
+                    n.* = try std.fmt.allocPrint(self.p.arena, "\x05{s}", .{n.*});
+                };
             } else {
                 try names.append(self.p.arena, name);
             }
@@ -2463,6 +2589,11 @@ pub const Parser = struct {
                 // nobs=v: io.loadRow exposes the source's obs count in `_setobs_`;
                 // desugar `nobs=v` to `v = _setobs_` (injected right after the set).
                 if (optvar.len > 0 and std.ascii.eqlIgnoreCase(base, "nobs")) {
+                    // STAT-SETEND-001: SAS 9.4 rejects NOBS= on UPDATE (and MERGE
+                    // has no NOBS=) — verified: `update a b nobs=nu;` is ERROR
+                    // 22-322; opensas used to accept it and print a count.
+                    if (std.mem.eql(u8, kw, "update") or std.mem.eql(u8, kw, "merge"))
+                        return self.p.diags.fail(error.ParseError, self.p.peek().line, kw ++ " option NOBS= is not valid", .{});
                     const rhs = try self.p.arena.create(ast.Expr);
                     rhs.* = .{ .variable = "_setobs_" };
                     try self.pending.append(self.p.arena, .{ .assign = .{ .target = optvar, .value = rhs } });
@@ -2495,6 +2626,14 @@ pub const Parser = struct {
                     // diagnostic, never the generic unknown-option arm (and never a
                     // silent sequential read).
                     return failGap(self.p.diags, self.p.peek().line, "{s} KEY= (indexed access) is not supported yet", .{kw});
+                } else if (optvar.len > 0 and std.mem.eql(u8, kw, "set") and
+                    (std.ascii.eqlIgnoreCase(base, "indsname") or std.ascii.eqlIgnoreCase(base, "curobs")))
+                {
+                    // STAT-SETEND-001: INDSNAME= and CUROBS= are valid SAS 9.4 SET
+                    // options (verified: `set one indsname=d curobs=k;` gives
+                    // d=WORK.ONE, k=1,2,3) that opensas does not implement — a
+                    // gap (rc 2, D-009), not a user error.
+                    return failGap(self.p.diags, self.p.peek().line, "SET {s}= is not supported yet", .{base});
                 } else
                     // Any other `name=var` statement option (CUROBS=, …) would be
                     // silently DROPPED here (BUG-setunknownopt) — `set m curobs=c;`
@@ -3111,6 +3250,27 @@ fn expandOf(a: std.mem.Allocator, toks: []const Token, diags: *diag.Diagnostics)
                     i += 2;
                     continue;
                 }
+                // STAT-NAMERANGE-001: `of x--y` / `of x-numeric-y` /
+                // `of x-character-y` — a NAME range list over the order of
+                // definition. Its members depend on the PDV at this statement
+                // (SAS 9.4: variables defined later are not in it), so wrap it
+                // in a synthetic `__ofrange("x","y","kind")` argument the
+                // executor's declare walk freezes (the STAT-ARRAYLIST-001
+                // frozen_of mechanism) and eval expands.
+                if (nameRangeAt(toks, i)) |r| {
+                    if (!first) try out.append(a, .{ .tag = .comma, .line = line });
+                    try out.append(a, .{ .tag = .name, .text = "__ofrange", .line = line });
+                    try out.append(a, .{ .tag = .lparen, .line = line });
+                    try out.append(a, .{ .tag = .string, .text = toks[i].text, .line = line });
+                    try out.append(a, .{ .tag = .comma, .line = line });
+                    try out.append(a, .{ .tag = .string, .text = toks[i + r.len - 1].text, .line = line });
+                    try out.append(a, .{ .tag = .comma, .line = line });
+                    try out.append(a, .{ .tag = .string, .text = r.kind, .line = line });
+                    try out.append(a, .{ .tag = .rparen, .line = line });
+                    first = false;
+                    i += r.len;
+                    continue;
+                }
                 if (i + 2 < toks.len and toks[i + 1].tag == .minus and toks[i + 2].tag == .name) {
                     var names: std.ArrayList([]const u8) = .empty; // NAME - NAME range
                     try expandRange(a, &names, toks[i].text, toks[i + 2].text);
@@ -3149,6 +3309,80 @@ fn expandOf(a: std.mem.Allocator, toks: []const Token, diags: *diag.Diagnostics)
         i += 1;
     }
     return out.toOwnedSlice(a);
+}
+
+/// STAT-NAMERANGE-001: a name range list starting at `toks[i]` — `a--b`
+/// (kind "all"), `a-numeric-b`, `a-character-b` — as its token count and kind.
+pub fn nameRangeAt(toks: []const Token, i: usize) ?struct { len: usize, kind: []const u8 } {
+    if (i + 3 >= toks.len or toks[i].tag != .name or toks[i + 1].tag != .minus) return null;
+    if (toks[i + 2].tag == .minus and toks[i + 3].tag == .name) return .{ .len = 4, .kind = "all" };
+    if (i + 4 < toks.len and toks[i + 2].tag == .name and toks[i + 3].tag == .minus and toks[i + 4].tag == .name) {
+        if (eqi(toks[i + 2].text, "numeric")) return .{ .len = 5, .kind = "numeric" };
+        if (eqi(toks[i + 2].text, "character")) return .{ .len = 5, .kind = "character" };
+    }
+    return null;
+}
+
+/// STAT-NAMERANGE-001: a name range list (`a--b`, `a-numeric-b`,
+/// `a-character-b`) left in a variable-list position after the OF lists were
+/// expanded is a context opensas does not resolve (KEEP/DROP/RETAIN/FORMAT/
+/// ARRAY/PUT statements, KEEP=/DROP= data set options, PROC VAR/BY/CLASS/
+/// TABLES...). Every one of those used to be a parse ERROR or — worse —
+/// silently took only the two endpoints (`keep=a--y`, `var a--y`), so fail
+/// LOUD as a gap (rc 2). ponytail: token heuristic — the same tokens are
+/// arithmetic (`x=a--b` is a minus minus b), so a list position is one whose
+/// previous token is a statement/list name, a `}` (ARRAY), `put (`, or
+/// `keep=`/`drop=`; statements opening with an expression keyword and
+/// (`ds_options_only`: procedures that resolve their own lists, PROC SQL)
+/// only check the `keep=`/`drop=` shape.
+pub fn nameRangeGuard(toks: []const Token, diags: *diag.Diagnostics, ds_options_only: bool, resolved_stmts: []const []const u8) Error!void {
+    const expr_kw = [_][]const u8{ "if", "then", "else", "where", "and", "or", "not", "eq", "ne", "lt", "gt", "le", "ge", "in", "when", "while", "until", "to", "return", "select", "do", "otherwise", "on", "having", "from", "as", "case", "end", "min", "max" };
+    var stmt_kw: []const u8 = "";
+    var at_start = true;
+    var i: usize = 0;
+    while (i < toks.len) : (i += 1) {
+        const t = toks[i];
+        if (t.tag == .semicolon) {
+            at_start = true;
+            continue;
+        }
+        if (at_start) {
+            stmt_kw = if (t.tag == .name) t.text else "";
+            at_start = false;
+        }
+        if (i == 0 or nameRangeAt(toks, i) == null) continue;
+        const prev = toks[i - 1];
+        const ds_opt = prev.tag == .eq and i >= 2 and toks[i - 2].tag == .name and
+            (eqi(toks[i - 2].text, "keep") or eqi(toks[i - 2].text, "drop"));
+        var list_pos = ds_opt;
+        if (!list_pos and !ds_options_only) {
+            var expr_stmt = false;
+            for (expr_kw) |k| if (eqi(stmt_kw, k)) {
+                expr_stmt = true;
+            };
+            if (!expr_stmt) {
+                if (prev.tag == .name) {
+                    list_pos = true;
+                    for (expr_kw) |k| if (eqi(prev.text, k)) {
+                        list_pos = false;
+                    };
+                }
+                // PUT: any list item position except a `(` group, which the PUT
+                // parser resolves or rejects itself.
+                if (eqi(stmt_kw, "put") and prev.tag != .lparen and prev.tag != .plus and prev.tag != .at and prev.tag != .hash) list_pos = true;
+            }
+        }
+        // Statements that resolve ranges themselves (DATA step KEEP/DROP:
+        // parseNameList + exec; PROC PRINT VAR/ID, PROC MEANS VAR).
+        if (list_pos and !ds_opt) for (resolved_stmts) |k| if (eqi(stmt_kw, k)) {
+            list_pos = false;
+        };
+        if (list_pos) {
+            diag.markGap();
+            const r = nameRangeAt(toks, i).?;
+            return diags.fail(error.ParseError, t.line, "the name range list {s}{s}{s} is only supported by opensas in a function OF list, CALL MISSING, ARRAY {{*}}, PUT (list) (=), the KEEP/DROP statements and PROC PRINT VAR/ID and PROC MEANS VAR (not in this statement or option).", .{ t.text, if (r.len == 4) "--" else if (eqi(r.kind, "numeric")) "-numeric-" else "-character-", toks[i + r.len - 1].text });
+        }
+    }
 }
 
 /// Token-level scan of an array's dimension spec, starting at the `{`/`[` token:
@@ -3613,6 +3847,45 @@ test "array: multi-dimensional {lo1:hi1, lo2:hi2} folds m{i,j} to a row-major fl
     try testing.expectError(error.ParseError, prog(a, &diags, "array s{2,*} s1-s6;"));
 }
 
+test "BUG-arraynameassign: an array name without a subscript is an illegal reference" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // SAS 9.4: each of these is "ERROR: Illegal reference to the
+    // array r." and the step does not run.
+    const bad = [_][]const u8{
+        "array r[3] r1-r3; r = 1;",
+        "array r[3] r1-r3; x = r;",
+        "array r[3] r1-r3; x = r + 1;",
+        "array r[3] r1-r3; r + 1;",
+        "array r[3] r1-r3; x = r1 * (2 - r);",
+    };
+    for (bad) |src| {
+        var d = diag.Diagnostics.init(a);
+        try testing.expectError(error.ParseError, prog(a, &d, src));
+        try testing.expectEqualStrings("Illegal reference to the array r.", d.list.items[0].message);
+    }
+    // the array itself as a function argument, and subscripted uses, stay legal
+    var d = diag.Diagnostics.init(a);
+    _ = try prog(a, &d, "array r[3] r1-r3; n = dim(r); r[1] = 2; r(2) = r{1} + 1; x = r1;");
+    try testing.expect(!d.hasErrors());
+}
+
+test "GAP-arrayinitneg: a sign starts the next initial value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = diag.Diagnostics.init(a);
+    // SAS 9.4: (1 -2 +3 -.5) is the four values 1 -2 3 -0.5.
+    const p = try prog(a, &d, "array v[4] (1 -2 +3 -.5);");
+    const inits = p[0].array.inits;
+    try testing.expectEqual(@as(usize, 4), inits.len);
+    try testing.expectEqual(@as(f64, 1), inits[0].num);
+    try testing.expectEqual(@as(f64, 2), inits[1].unary.operand.num);
+    try testing.expectEqual(@as(f64, 3), inits[2].num);
+    try testing.expectEqual(@as(f64, 0.5), inits[3].unary.operand.num);
+}
+
 test "array/retain initial values are CONSTANTS ONLY — a variable or expression fails LOUD (GH#81 ISS-arrayinitnonconst)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -3629,10 +3902,11 @@ test "array/retain initial values are CONSTANTS ONLY — a variable or expressio
         .{ .src = "array v[2](a1 a2);", .needle = "The variable a1 is not a valid initial value for the array v" },
         .{ .src = "array v[2] $ ('x' b);", .needle = "The variable b is not a valid initial value for the array v" },
         .{ .src = "array v[2] (put(1,8.) 2);", .needle = "The function call put() is not a valid initial value" },
-        // rider (i): the `n*value` repeat rule used to swallow `2*3` and report a
-        // confusing "3 initial values exceeds 2 elements"; `1+1` is now named for
-        // what it is, at the init site.
-        .{ .src = "array v[2] (1+1 2*3);", .needle = "An expression is not a valid initial value for the array v" },
+        // rider (i): an operator after a value names the expression at the init
+        // site. `+`/`-` are signs of the next value, not operators
+        // (GAP-arrayinitneg), so `(1+1 2*3)` is the four values 1 1 3 3.
+        .{ .src = "array v[2] (1/2 3);", .needle = "An expression is not a valid initial value for the array v" },
+        .{ .src = "retain x (1*2);", .needle = "An expression is not a valid initial value in the RETAIN statement" },
         // rider (ii): the RETAIN paren list, same rule, same file.
         .{ .src = "retain x (a);", .needle = "The variable a is not a valid initial value in the RETAIN statement" },
         .{ .src = "retain x y (1 z);", .needle = "The variable z is not a valid initial value in the RETAIN statement" },
@@ -4316,6 +4590,22 @@ test "SET/MERGE unknown option (KEY=/CUROBS=) fails LOUD; supported ones stay qu
     try testing.expectError(error.ParseError, prog(a, &diags2, "merge a b curobs=c;"));
     try testing.expect(diags2.hasErrors());
 
+    // STAT-SETEND-001: SET INDSNAME=/CUROBS= are valid SAS → gap (rc 2), not rc 1.
+    for ([_][]const u8{ "set a indsname=d;", "set a curobs=k;" }) |src| {
+        diag.resetGap();
+        var dg = diag.Diagnostics.init(a);
+        try testing.expectError(error.ParseError, prog(a, &dg, src));
+        try testing.expectEqual(@as(u8, 2), diag.exitCode(diag.gapHit(), dg.hasErrors()));
+    }
+    // …and NOBS= on MERGE/UPDATE is a user error in SAS 9.4 (ERROR 22-322) → rc 1.
+    for ([_][]const u8{ "merge a b nobs=n;", "update a b nobs=n;" }) |src| {
+        diag.resetGap();
+        var dg = diag.Diagnostics.init(a);
+        try testing.expectError(error.ParseError, prog(a, &dg, src));
+        try testing.expectEqual(@as(u8, 1), diag.exitCode(diag.gapHit(), dg.hasErrors()));
+    }
+    diag.resetGap();
+
     // Supported statement options (nobs=/end=/point=) + parenthesized dataset
     // options (keep=/where= route through serializeParens) are untouched.
     var diags3 = diag.Diagnostics.init(a);
@@ -4356,9 +4646,11 @@ test "length statement truncates char assignments via __assignc desugar" {
     var diags = diag.Diagnostics.init(a);
 
     const p = try prog(a, &diags, "length code $ 3; code = \"ABCDEF\"; x = 5;");
-    // stmt 0 is the inert length node (empty drop)
-    try testing.expect(p[0] == .drop);
-    try testing.expectEqual(@as(usize, 0), p[0].drop.len);
+    // stmt 0 is the inert length node; STAT-PDVORDER-001: it carries the
+    // statement's names (its position for exec's declare walk)
+    try testing.expect(p[0] == .length_pos);
+    try testing.expectEqual(@as(usize, 1), p[0].length_pos.len);
+    try testing.expectEqualStrings("code", p[0].length_pos[0]);
     // stmt 1: code = __assignc("ABCDEF", 3)  — truncation desugar (was substr;
     // __assignc also renders a numeric rhs BESTn. right-justified, BUG-numcharwidth)
     const asn = p[1].assign;
@@ -4449,17 +4741,19 @@ test "input &/~/x= and put trailing @/@@ fail loud, naming the modifier (GAP-inp
     try testing.expectEqualStrings("input: the ~ modifier (list input of quoted values) is not supported", diags.list.items[diags.list.items.len - 1].message);
     try testing.expectError(error.ParseError, prog(a, &diags, "input x=;"));
     try testing.expectEqualStrings("input: named input (x=) is not supported", diags.list.items[diags.list.items.len - 1].message);
-    try testing.expectError(error.ParseError, prog(a, &diags, "put x @;"));
-    try testing.expectEqualStrings("put: only an integer @n or @(expression) column pointer is supported — no trailing-@ line hold or @'string' search", diags.list.items[diags.list.items.len - 1].message);
+    try testing.expectError(error.ParseError, prog(a, &diags, "put @v x;"));
+    try testing.expectEqualStrings("put: only an integer @n or @(expression) column pointer is supported — no @variable or @'string' search", diags.list.items[diags.list.items.len - 1].message);
     // GAP-atexpression-put landed `@(expression)` (Statements printed p.269) but
     // NOT its `@numeric-variable` neighbour one entry above (`a=15; put @a name
     // $10.;`) — that stays a LOUD gap, pinned here so it can never start silently
     // meaning something else. `@(a)` is the supported spelling of the same thing.
     try testing.expectError(error.ParseError, prog(a, &diags, "put @a x;"));
-    try testing.expectEqualStrings("put: only an integer @n or @(expression) column pointer is supported — no trailing-@ line hold or @'string' search", diags.list.items[diags.list.items.len - 1].message);
+    try testing.expectEqualStrings("put: only an integer @n or @(expression) column pointer is supported — no @variable or @'string' search", diags.list.items[diags.list.items.len - 1].message);
     _ = try prog(a, &diags, "put @(a) x; put @(a*3+1) x; put @(1+2) 'lit';"); // the parenthesised form parses
-    try testing.expectError(error.ParseError, prog(a, &diags, "put x @@;"));
-    try testing.expectEqualStrings("put: trailing @@ (output line hold across iterations) is not supported", diags.list.items[diags.list.items.len - 1].message);
+    // GAP-puttrailingat: trailing @ and @@ parse to a final hold item.
+    const h = try prog(a, &diags, "put x @; put x @@;");
+    try testing.expect(h[0].put[1] == .hold and h[1].put[1] == .hold);
+    try testing.expectError(error.ParseError, prog(a, &diags, "put x @@ y;"));
 
     // `?`/`??` stay accepted: opensas INPUT is already silent-missing on bad
     // data, so the suppression markers change nothing (GAP-inputstmtqq).
@@ -4496,7 +4790,6 @@ test "D-009: a recognized-but-unsupported syntax gap exits 2, a real syntax erro
         "input x ~ $;", // ~ list-input modifier
         "input x=;", // named input
         "put overprint \"x\";", // PUT OVERPRINT directive
-        "put x @@;", // trailing @@ output-line hold
         "by groupformat age;", // BY GROUPFORMAT
         "modify master key=id;", // MODIFY KEY= indexed access
         "remove a;", // named REMOVE (multi-dataset MODIFY form)
@@ -4522,7 +4815,6 @@ test "D-009: a recognized-but-unsupported syntax gap exits 2, a real syntax erro
         "put (a b)(@x 4. 5.);", // group format-list @numeric-variable
         "put (a b)(@(x) 4. 5.);", // group format-list @(expression)
         "put @x a;", // @numeric-variable
-        "put a @;", // trailing @ output line hold
         // GAP-inputpointerguard: INPUT's `+`/`#` pointer guards — same split as
         // the PUT family above, against Statements Table 2.3 (INPUT pointer
         // controls, printed p.174). These used to fall THROUGH the guard to
@@ -5213,4 +5505,102 @@ test "BUG-xstmtsilentnoop: X and DM-to-a-FILE emit a NOTE instead of vanishing; 
     try testing.expectEqual(@as(usize, 2), q.len);
     try testing.expect(q[0] == .assign);
     try testing.expect(q[1] == .assign);
+}
+
+test "STAT-NAMERANGE-001: name range lists outside OF/KEEP/DROP fail loud; arithmetic and OF ranges parse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Unresolved list contexts: each is a loud ParseError naming the range
+    // (KEEP=/DROP= options and PROC VAR used to take only the endpoints).
+    const loud = [_][]const u8{
+        "set one(keep=a--y);",
+        "set one(drop=a-numeric-z);",
+        "put x--y;",
+        "proc sort data=one; by a-character-y; run;",
+        "retain x--y;",
+        "format x--y 5.;",
+        "length x-character-y $3;",
+        "proc print data=one; var a--y; run;",
+        "proc means data=one; class x--a; var y; run;",
+        "proc sort data=one; by x--a; run;",
+        "proc freq data=one; tables x-numeric-a; run;",
+        "put 'lab' x--y;",
+        "put x-numeric-y;",
+    };
+    for (loud) |src| {
+        var d = diag.Diagnostics.init(a);
+        const toks = try lex.tokenize(a, src, &d);
+        try testing.expectError(error.ParseError, nameRangeGuard(toks, &d, false, &.{ "keep", "drop" }));
+        try testing.expect(d.hasErrors());
+    }
+    // Arithmetic and resolved contexts pass the guard.
+    const quiet = [_][]const u8{
+        "z = x--y;",
+        "z = x-numeric-y;",
+        "if x--y then put 'ok';",
+        "where x--y > 0;",
+        "do i = 1 to a--b; end;",
+        "keep a--y;",
+        "drop a-numeric-z b--c;",
+        "s = sum(x--y);",
+        "g = -x--y;",
+        "h = (x)--y;",
+        "i = x--(y);",
+        "j = x - - y;",
+        "v = b max x--y;",
+        "u = b min x-numeric-y;",
+        "z = sum(x--y, 1);",
+        "else z = a--b;",
+        "when (1) z = a--b;",
+        "put (x--y) (=);",
+        "put +(a--b) x;",
+        "call symput('m', a--b);",
+    };
+    for (quiet) |src| {
+        var d = diag.Diagnostics.init(a);
+        const toks = try lex.tokenize(a, src, &d);
+        try nameRangeGuard(toks, &d, false, &.{ "keep", "drop" });
+        try testing.expect(!d.hasErrors());
+    }
+    // Procedure statements that resolve their lists are let through; others are not.
+    {
+        var d4 = diag.Diagnostics.init(a);
+        const t4 = try lex.tokenize(a, "proc print data=one; var a--y; id c--c; run;", &d4);
+        try nameRangeGuard(t4, &d4, false, &.{ "var", "id" });
+        var d5 = diag.Diagnostics.init(a);
+        const t5 = try lex.tokenize(a, "proc print data=one; sum a--y; run;", &d5);
+        try testing.expectError(error.ParseError, nameRangeGuard(t5, &d5, false, &.{ "var", "id" }));
+    }
+    // ds_options_only (PROC SQL, STAT procedures): only KEEP=/DROP= is checked.
+    {
+        var d = diag.Diagnostics.init(a);
+        const toks = try lex.tokenize(a, "select a--b from one(keep=x--y);", &d);
+        try testing.expectError(error.ParseError, nameRangeGuard(toks, &d, true, &.{}));
+        var d2 = diag.Diagnostics.init(a);
+        const t2 = try lex.tokenize(a, "select a--b from one;", &d2);
+        try nameRangeGuard(t2, &d2, true, &.{});
+    }
+    // OF ranges become one synthetic __ofrange("first","last","kind") argument.
+    var d = diag.Diagnostics.init(a);
+    const p = try prog(a, &d, "s = sum(of x--y, z); t = cats(of a-character-b);");
+    const sargs = p[0].assign.value.call.args;
+    try testing.expectEqual(@as(usize, 2), sargs.len);
+    try testing.expectEqualStrings("__ofrange", sargs[0].call.name);
+    try testing.expectEqualStrings("x", sargs[0].call.args[0].str);
+    try testing.expectEqualStrings("y", sargs[0].call.args[1].str);
+    try testing.expectEqualStrings("all", sargs[0].call.args[2].str);
+    try testing.expectEqualStrings("character", p[1].assign.value.call.args[0].call.args[2].str);
+    // ARRAY: only `{*}` with the range as the sole member list; PUT: only `(range) (=)`.
+    for ([_][]const u8{ "array q{2} x--y;", "array q{*} x--y (1 2);", "array q{*} a x--y;", "put (x--y) (3.);", "put (a x--y) (=);" }) |src| {
+        var dg = diag.Diagnostics.init(a);
+        try testing.expectError(error.ParseError, prog(a, &dg, src));
+    }
+    const arr = try prog(a, &d, "array q{*} $ x-character-y; put (x--y) (=);");
+    try testing.expectEqualStrings("x\x00y\x00character", arr[0].array.range.?);
+    try testing.expectEqualStrings("\x03x\x00y\x00all", arr[1].put[0].named.name);
+    // KEEP/DROP carry a \x03first\x00last\x00kind marker.
+    const k = try prog(a, &d, "keep a--y q;");
+    try testing.expectEqualStrings("\x03a\x00y\x00all", k[0].keep[0]);
+    try testing.expectEqualStrings("q", k[0].keep[1]);
 }

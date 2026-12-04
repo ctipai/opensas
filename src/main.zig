@@ -99,6 +99,7 @@ fn cliMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map
     // Parse `--sasautos <dir>` (autocall library) anywhere in the args; the first
     // non-flag arg is the input `.sas`. `$SASAUTOS` is the fallback.
     var file: ?[]const u8 = null;
+    var graphics_dir: ?[]const u8 = null;
     var sasautos: ?[]const u8 = environ_map.get("SASAUTOS");
     var log_path: ?[]const u8 = null;
     var ai: usize = 1;
@@ -117,6 +118,13 @@ fn cliMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map
             }
             log_path = args[ai + 1];
             ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--graphics-dir")) {
+            if (ai + 1 >= args.len or args[ai + 1].len == 0) {
+                std.debug.print("opensas: --graphics-dir requires a directory\n", .{});
+                std.process.exit(1);
+            }
+            ai += 1;
+            graphics_dir = args[ai];
         } else if (std.mem.eql(u8, args[ai], "--version") or std.mem.eql(u8, args[ai], "-V")) {
             // GH#10 ISS-versionflag: SHORT-CIRCUIT before the input file is even
             // opened — `sas --version anything.sas` still prints, and the old
@@ -134,7 +142,7 @@ fn cliMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map
         }
     }
     if (file == null) {
-        std.debug.print("usage: opensas [--sasautos <dir>] [--log <file>] <file.sas>\n", .{});
+        std.debug.print("usage: opensas [--sasautos <dir>] [--graphics-dir <dir>] [--log <file>] <file.sas>\n", .{});
         return 0;
     }
     if (log_path) |lp| redirectLog(io, lp);
@@ -151,7 +159,7 @@ fn cliMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map
     var out: std.ArrayList(u8) = .empty;
     g_live_out = &out;
     g_live_diags = &diags;
-    interpret(a, &out, &diags, src, io) catch |e| {
+    interpretNative(a, &out, &diags, src, io, graphics_dir) catch |e| {
         // An OutOfMemory that reaches here did not come from a failed allocation
         // (that ends the run in `sas.oom`): a size computation that overflowed
         // reports it. It ends the run the same way, whatever else was reported.
@@ -192,13 +200,20 @@ fn cliMain(a: std.mem.Allocator, io: Io, args: []const [:0]const u8, environ_map
 /// and no shell. A log file that cannot be opened is exit 2 with the reason on
 /// the original stderr; the program is not run without its log.
 fn redirectLog(io: Io, path: []const u8) void {
-    const f = Io.Dir.cwd().createFile(io, path, .{}) catch |e| {
-        std.debug.print("opensas: cannot open the log {s} ({t})\n", .{ path, e });
+    // Windows has handles, not descriptors 1 and 2 to replace: refuse there,
+    // as a log that cannot be opened is refused, rather than run without it.
+    if (@import("builtin").os.tag == .windows) {
+        std.debug.print("opensas: --log is not supported on Windows\n", .{});
         std.process.exit(2);
-    };
-    if (!dup2Ok(f.handle, 1) or !dup2Ok(f.handle, 2)) {
-        std.debug.print("opensas: cannot redirect the log to {s}\n", .{path});
-        std.process.exit(2);
+    } else {
+        const f = Io.Dir.cwd().createFile(io, path, .{}) catch |e| {
+            std.debug.print("opensas: cannot open the log {s} ({t})\n", .{ path, e });
+            std.process.exit(2);
+        };
+        if (!dup2Ok(f.handle, 1) or !dup2Ok(f.handle, 2)) {
+            std.debug.print("opensas: cannot redirect the log to {s}\n", .{path});
+            std.process.exit(2);
+        }
     }
 }
 
@@ -210,7 +225,7 @@ fn dup2Ok(old: std.posix.fd_t, new: std.posix.fd_t) bool {
 }
 
 /// THE exit code for a finished run — D-009, including its ABORT override.
-/// 0 clean, 1 user-program error (their SAS is wrong — parse/exec/data errors
+/// 0 clean, 1 explicit warning condition or user-program error (parse/exec/data errors
 /// reported via `diags`, or a format error via `format.formatErrored`), 2 opensas
 /// defect/gap (any UNSUPPORTED: path — `failLoud`'s `g_failed` or proc's
 /// unsupported → `diag.gapHit()` — plus a caught propagated defect). A gap
@@ -228,7 +243,7 @@ fn dup2Ok(old: std.posix.fd_t, new: std.posix.fd_t) bool {
 pub fn processExitCode(diags: *const sas.diag.Diagnostics) u8 {
     if (sas.exec.g_abort_rc) |arc| return arc;
     const gap = g_failed or sas.diag.gapHit();
-    const user_err = diags.hasErrors() or sas.format.formatErrored();
+    const user_err = diags.hasErrors() or diags.warning_status or sas.format.formatErrored();
     return sas.diag.exitCode(gap, user_err);
 }
 
@@ -280,6 +295,28 @@ fn userErr(diags: *sas.diag.Diagnostics, comptime fmt: []const u8, args: anytype
     diags.report(.err, 0, fmt, args) catch {};
 }
 
+/// Native CLI graphics sessions are scoped to one interpretation. The bare
+/// `interpret` path (unit tests / corpus) keeps its numerical-consumer contract.
+fn interpretNative(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag.Diagnostics, src: []const u8, io: Io, graphics_dir: ?[]const u8) !void {
+    var graphics = sas.proc.native_graphics.Session{ .arena = a, .io = io, .diags = diags, .cli_dir = graphics_dir, .listing = &ods_listing };
+    native_graphics_session = &graphics;
+    defer native_graphics_session = null;
+    try interpret(a, out, diags, src, io);
+}
+
+/// Embedded/wasm graphics: same ODS GRAPHICS ON/OFF gating as the CLI, but SVGs
+/// stay in memory (`svgs`) instead of being written under a directory. D-022's
+/// "embedded interpreters supply their own plot consumer".
+pub fn interpretEmbedded(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag.Diagnostics, src: []const u8, svgs: *std.ArrayList(sas.proc.native_graphics.Graphic)) !void {
+    var graphics = sas.proc.native_graphics.Session{ .arena = a, .diags = diags, .listing = &ods_listing };
+    native_graphics_session = &graphics;
+    defer native_graphics_session = null;
+    // Hand over what was drawn even when the run stops with an error: the
+    // listing of the earlier steps is shown, so their plots must be too.
+    defer svgs.appendSlice(a, graphics.retained.items) catch {};
+    try interpret(a, out, diags, src, null);
+}
+
 /// Run a whole `.sas` source, appending all program output to `out`. `io` is
 /// null for the pure-in-memory path (unit tests, corpus programs); with an `Io`,
 /// CSV-backed LIBNAME datasets are read before and written after the run.
@@ -289,6 +326,7 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     // reinstalls its own this run) — plus format.zig's other run-scoped globals
     // (BUG-fmterrorneverreset: g_fmt_error, g_nofmterr; see resetPerRun there).
     ods_capture = .{};
+    ods_listing = .{};
     sas.format.resetPerRun();
     sas.functions.resetPerRun(); // drop prior-run prx/dsfns/hashing handles (taste #12)
     sas.diag.resetGap(); // clear the per-run opensas-gap flag (D-009 exit code)
@@ -299,6 +337,8 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     // format flags above came to leak there.
     g_failed = false;
     sas.exec.g_abort_rc = null; // clear any prior run's ABORT (BUG-abortreturncode)
+    temporary_filenames = .empty;
+    defer cleanupTemporaryFilenames();
     fileref_count = 0; // new session: drop prior-run filerefs (their name/path slices point into the prior run's freed arena — wasm runs many programs per load)
     var lib = sas.exec.Library.init(a);
     lib.diags = diags; // GH#15: so a read-only-libref output access reports LOUD
@@ -390,6 +430,8 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
         try runExpanded(&ctx, remainder, chunks.len == 1);
         chunk_line += std.mem.count(u8, chunk, "\n");
     }
+    // STAT-PLAN-004: a PROC PLAN left open at the end of the program.
+    try sas.plan.finish(diags);
 
     if (io) |iov| try writeLibOutputs(a, iov, &lib, libref_list.items, loaded_ro.items);
 }
@@ -410,6 +452,8 @@ const StepCtx = struct {
     // unreadable (already reported once, naming the real cause) — later
     // loadLibInputs passes skip the re-read AND the re-report.
     damaged: *std.StringHashMap(void),
+    reg_session: ?sas.reg.Session = null,
+    glm_session: ?sas.glm.Session = null,
     ended: bool = false, // ENDSAS seen: stop reading input, exit normally (BUG-endsasexit)
     // NOTE-chunkrelativelineno (QA tick312 F3): the current raw chunk's start
     // line in src, minus 1 — tokenize restarts line numbering per chunk, so a
@@ -495,10 +539,40 @@ fn runExpanded(ctx: *StepCtx, text: []const u8, allow_anon: bool) sas.diag.Error
         }
     }
     toks = try coalesceLibrefs(a, toks, ctx.librefs.items);
+    // Built-in samples must never shadow an explicitly assigned SASHELP libref.
+    if(findLibref(ctx.librefs.items,"sashelp")==null) try sas.sashelp.loadReferenced(a,ctx.lib,toks);
     // BUG-existdisk: a libref member named only inside macro text first appears
     // as a literal `lib.ds` token HERE, after runtime expansion — the up-front
     // preload in `interpret` never saw it. Load any still-missing members now.
     if (ctx.io) |iov| try loadLibInputs(a, iov, ctx.lib, ctx.librefs.items, toks, ctx.loaded_ro, ctx.damaged, ctx.diags);
+    if (try sas.anova.continuation(.{ .resolve_fileref = &findFileref, .arena = a, .lib = ctx.lib, .diags = ctx.diags, .capture = &ods_capture, .listing = &ods_listing, .graphics = native_graphics_session, .listing_titles = ctx.globals }, ctx.out, toks)) return;
+    // STAT-PLAN-004: an open PROC PLAN takes the leading PLAN statements.
+    if (try sas.plan.continuation(.{ .resolve_fileref = &findFileref, .arena = a, .lib = ctx.lib, .diags = ctx.diags, .capture = &ods_capture, .listing = &ods_listing, .graphics = native_graphics_session, .listing_titles = ctx.globals }, ctx.out, toks)) |n| {
+        if (n >= toks.len or toks[n].tag == .eof) return;
+        toks = toks[n..];
+    }
+    try sas.catmod.applyTitles(a, ctx.globals, ctx.diags, toks);
+    if (try sas.catmod.continuation(.{ .resolve_fileref = &findFileref, .arena = a, .lib = ctx.lib, .diags = ctx.diags, .capture = &ods_capture, .listing = &ods_listing, .graphics = native_graphics_session, .listing_titles = ctx.globals }, ctx.out, toks)) return;
+    if (ctx.glm_session) |*session| {
+        if (toks.len > 0 and toks[0].tag == .name and sas.glm.continuationKeyword(toks[0].text)) {
+            const pcx: sas.proc.ProcCtx = .{ .resolve_fileref = &findFileref, .arena = a, .lib = ctx.lib, .diags = ctx.diags, .capture = &ods_capture, .listing = &ods_listing, .graphics = native_graphics_session };
+            if (!try session.continuation(pcx, toks)) ctx.glm_session = null;
+            return;
+        }
+    }
+    if (ctx.reg_session) |*session| {
+        if (sas.reg.continuationStart(toks)) {
+            const pcx: sas.proc.ProcCtx = .{ .resolve_fileref = &findFileref, .arena = a, .lib = ctx.lib, .diags = ctx.diags, .capture = &ods_capture, .listing = &ods_listing, .graphics = native_graphics_session };
+            var discard: std.ArrayList(u8) = .empty;
+            // STAT-ODSSEL-001: REG does not route its objects; see runProc.
+            const named = ods_listing.open and ods_listing.named() and !ods_listing.onlyGraphs();
+            const output = if (!named and ods_listing.accepts("reg")) ctx.out else &discard;
+            const more = try session.continuation(pcx, output, toks);
+            if (!more) ctx.reg_session = null;
+            if (named and discard.items.len > 0) return sas.proc.failGap(ctx.diags, 0, "ODS SELECT/EXCLUDE of individual output objects is not implemented for PROC reg; its listing was not printed", .{});
+            return;
+        }
+    }
     const segs = try segments(a, toks, !allow_anon, ctx.diags);
     if (segs.len == 0) {
         if (allow_anon and toks.len > 0 and !ctx.diags.hasStepErrors())
@@ -575,12 +649,23 @@ fn runExpanded(ctx: *StepCtx, text: []const u8, allow_anon: bool) sas.diag.Error
             // default, where this branch is unreachable with live step errors
             // (the gate above skips instead).
             if (!ctx.diags.syntax_check) ctx.diags.spendStepErrors();
+            ctx.reg_session = null; // a new DATA/PROC step terminates REG
+            ctx.glm_session = null; // and retained GLM state
+            // GH#68: every DATA/PROC step starts by resetting &SYSINFO to 0
+            // (SAS 9.4: it reads 0 after any step following a PROC COMPARE,
+            // and survives global statements); PROC COMPARE then sets it.
+            // ponytail: SAS resets when the step's first statement is read, so
+            // an `&sysinfo` written INSIDE the next step's own text resolves to
+            // 0 there; here that text was already expanded with the COMPARE
+            // value. The divergence can only read a difference SAS would hide,
+            // never hide one.
+            try ctx.lib.setMacroVar("sysinfo", "0");
             const step_toks = try sas.macro.bindStepVars(a, toks[seg.start..seg.end], &ctx.lib.macro_vars, ctx.diags);
             // PROC COPY runs here, not in runProc: it needs the CURRENT libref
             // bindings and Io to write through them eagerly (GAP-proccopy).
             if (step_toks.len > 1 and eqi(step_toks[0].text, "proc") and eqi(step_toks[1].text, "copy")) {
                 try runProcCopy(ctx, step_toks);
-            } else try runStep(a, ctx.out, ctx.lib, ctx.diags, step_toks, ctx.globals, ctx.io);
+            } else try runStep(a, ctx.out, ctx.lib, ctx.diags, step_toks, ctx.globals, ctx.io, &ctx.reg_session, &ctx.glm_session);
             // NOTE parity (GH#3 ISS-steperrhalt): real SAS ends the FAILING step
             // ITSELF with the same NOTE the later skipped steps get (Language
             // Reference: Concepts Ch.8 Examples 8.2/8.4/8.8) — opensas used to
@@ -687,7 +772,29 @@ fn parseLibnames(a: std.mem.Allocator, diags: ?*sas.diag.Diagnostics, toks: []co
         // The path string may be preceded by an engine keyword: `libname x [xport] "…"`.
         var pi = i + 2;
         while (pi < toks.len and toks[pi].tag != .semicolon and toks[pi].tag != .string) pi += 1;
-        if (pi >= toks.len or toks[pi].tag != .string) continue;
+        if (pi >= toks.len or toks[pi].tag != .string) {
+            // STAT-FREQ-020: the path-less engine form `libname td teradata
+            // server=… ;` is how a DBMS table reaches PROC FREQ in-database
+            // computation (S154 ch.47 "In-Database Computation"). It used to
+            // fall through here SILENTLY — no engine check, the libref never
+            // bound, and the run carried on as if the statement were inert.
+            // Same split as the path arm below: opensas has no SAS/ACCESS
+            // engine, so the statement is rejected at the statement.
+            if (diags) |d| if (toks[i + 2].tag == .name) {
+                const eng = toks[i + 2].text;
+                if (!eqi(eng, "clear") and !eqi(eng, "list") and !eqi(eng, "base") and
+                    !eqi(eng, "v9") and !eqi(eng, "xport"))
+                {
+                    if (isDocLibEngine(eng)) {
+                        sas.diag.markGap();
+                        try d.report(.err, toks[i + 2].line, "LIBNAME engine {s} is not supported (BASE/V9/XPORT only)", .{eng});
+                    } else {
+                        try d.report(.err, toks[i + 2].line, "The {s} engine cannot be found.", .{eng});
+                    }
+                }
+            };
+            continue;
+        }
         // NOTE-libnameengine (D-015 silent superset): the engine keyword used
         // to be accepted and SKIPPED — member format is sniffed from the file
         // extension, so `libname t boguseng "x";` ran CLEAN where SAS errors
@@ -757,6 +864,32 @@ fn parseLibnames(a: std.mem.Allocator, diags: ?*sas.diag.Diagnostics, toks: []co
                 j + 2 < toks.len and toks[j + 1].tag == .eq and toks[j + 2].tag == .name)
             {
                 j += 3; // INERT storage-property pair, per the header comment
+            } else if (toks[j].tag == .name and eqi(toks[j].text, "sqlgeneration")) {
+                // STAT-FREQ-020: the chapter names LIBNAME as a place for
+                // SQLGENERATION=; SAS 9.4M9 assigns `libname bx base "…"
+                // sqlgeneration=dbms;` clean. Inert for the
+                // same reason as the OPTIONS arm: no DBMS tables exist here.
+                // An invalid value is SAS's `ERROR 23-7: Invalid value for the
+                // SQLGENERATION option.` + `Error in the LIBNAME statement.`
+                // (probe: `sqlgeneration=bogus`, rc 1); a missing or
+                // unobserved value class was not probed → gap.
+                switch (sqlgenerationValue(toks, j + 1)) {
+                    .ok => |n| j += 1 + n,
+                    .invalid => {
+                        if (diags) |d| {
+                            try d.report(.err, toks[j].line, "Invalid value for the SQLGENERATION option.", .{});
+                            try d.report(.err, toks[j].line, "Error in the LIBNAME statement.", .{});
+                        }
+                        while (j < toks.len and toks[j].tag != .semicolon) j += 1;
+                    },
+                    .missing, .unverified => {
+                        if (diags) |d| {
+                            sas.diag.markGap();
+                            try d.report(.err, toks[j].line, "LIBNAME option SQLGENERATION= value form is not supported (unverified)", .{});
+                        }
+                        while (j < toks.len and toks[j].tag != .semicolon) j += 1;
+                    },
+                }
             } else {
                 if (diags) |d| {
                     // The documented-but-unimplemented set is OUR gap (rc 2,
@@ -984,7 +1117,10 @@ fn coalesceLibrefs(a: std.mem.Allocator, toks: []const Token, librefs: []const L
         // Fold `<libref>.<name>` for a declared libref, and also the implicit
         // `work.<name>` (WORK is the default library) — BUG-twolevelread.
         if (i + 2 < toks.len and toks[i].tag == .name and toks[i + 1].tag == .dot and
-            toks[i + 2].tag == .name and (findLibref(librefs, toks[i].text) != null or eqi(toks[i].text, "work")))
+            toks[i + 2].tag == .name and (findLibref(librefs, toks[i].text) != null or eqi(toks[i].text, "work") or
+            // STAT-SASHELP-001: a built-in SASHELP sample member reads as one
+            // two-level name everywhere (PROC DATA=, SQL FROM), not only in SET.
+            (eqi(toks[i].text, "sashelp") and findLibref(librefs, "sashelp") == null and sas.sashelp.isBuiltin(toks[i + 2].text))))
         {
             const text = try std.fmt.allocPrint(a, "{s}.{s}", .{ toks[i].text, toks[i + 2].text });
             try out.append(a, .{ .tag = .name, .text = text, .line = toks[i].line });
@@ -1531,7 +1667,9 @@ fn stepEnd(toks: []const Token, from: usize) usize {
 /// top-level handler (GAP-titleinsql). The numbered-line/cancel semantics and the
 /// stamp order (titles atop a listing, footnotes below) live on the type there.
 const Globals = sas.sql.Titles;
+var ods_listing: sas.proc.OdsListing = .{};
 var ods_capture: sas.proc.ods.Capture = .{};
+var native_graphics_session: ?*sas.proc.native_graphics.Session = null;
 
 /// A top-level global statement. TITLE/FOOTNOTE update the persistent state
 /// (emitted later by the listing procs); OPTIONS applies runtime settings,
@@ -1669,10 +1807,12 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                 // and validated; listing procs do NOT wrap/paginate to them yet
                 // (accepted, not an error). Fail LOUD on garbage like OBS=.
                 const is_ls = eqi(t.text, "linesize") or eqi(t.text, "ls");
-                const v: ?usize = if (i + 2 < toks.len and toks[i + 1].tag == .eq and toks[i + 2].tag == .number)
-                    std.fmt.parseInt(usize, toks[i + 2].text, 10) catch null
-                else
-                    null;
+                const v: ?usize = if (i + 2 < toks.len and toks[i + 1].tag == .eq) switch (toks[i + 2].tag) {
+                    .number => std.fmt.parseInt(usize, toks[i + 2].text, 10) catch null,
+                    // SAS 9.4 System Options: Reference, PAGESIZE=.
+                    .name => if (!is_ls and eqi(toks[i + 2].text, "max")) 32767 else if (!is_ls and eqi(toks[i + 2].text, "min")) 15 else null,
+                    else => null,
+                } else null;
                 if (v) |n| {
                     if (is_ls) sas.io.global_linesize = n else sas.io.global_pagesize = n;
                     i += 3;
@@ -1871,6 +2011,42 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                 sas.diag.markGap();
                 try diags.report(.err, t.line, "system option NOREPLACE is not supported", .{});
                 return;
+            } else if (eqi(t.text, "locale")) {
+                // Existing formats and collation implement the en_US baseline.
+                // Other locales must not silently retain US separators/dates.
+                if (i + 2 < toks.len and toks[i + 1].tag == .eq and
+                    (toks[i + 2].tag == .name or toks[i + 2].tag == .string))
+                {
+                    const v = toks[i + 2].text;
+                    if (eqi(v, "en_US")) {
+                        i += 3;
+                        continue;
+                    }
+                    sas.diag.markGap();
+                    try diags.report(.err, t.line, "system option LOCALE={s} is not supported", .{v});
+                    return;
+                }
+                try diags.report(.err, t.line, "Invalid value for the LOCALE option.", .{});
+                return;
+            } else if (eqi(t.text, "validmemname")) {
+                // SAS 9.4 Concepts, printed p.33: COMPAT is an alias for
+                // COMPATIBLE, the ordinary member-name mode used here.
+                // EXTEND requires additional member-name semantics; do not
+                // silently accept it as an ordinary identifier mode.
+                if (i + 2 < toks.len and toks[i + 1].tag == .eq and toks[i + 2].tag == .name) {
+                    const v = toks[i + 2].text;
+                    if (eqi(v, "compatible") or eqi(v, "compat")) {
+                        i += 3;
+                        continue;
+                    }
+                    if (eqi(v, "extend")) {
+                        sas.diag.markGap();
+                        try diags.report(.err, t.line, "system option VALIDMEMNAME=EXTEND is not supported", .{});
+                        return;
+                    }
+                }
+                try diags.report(.err, t.line, "Invalid value for the VALIDMEMNAME option.", .{});
+                return;
             } else if (eqi(t.text, "validvarname")) {
                 // VALIDVARNAME=V6 has one safety-relevant tooth opensas can
                 // honour locally: a created variable name may not exceed 8
@@ -1883,6 +2059,7 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                         sas.pdv.setValidVarName(.v6);
                     } else if (eqi(v, "v7") or eqi(v, "upcase") or eqi(v, "any")) {
                         sas.pdv.setValidVarName(.v7);
+                        if (eqi(v, "any")) sas.pdv.setRequestedAny();
                     } else {
                         try diags.report(.err, t.line, "Invalid value for the VALIDVARNAME option.", .{});
                         return;
@@ -1915,7 +2092,7 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                 // default) is opensas's existing redefine-allows behavior;
                 // NOMREPLACE makes a REdefinition ERROR in SAS's own wording and
                 // keeps the original definition (macro.zig handleMacro; oracle
-                // probe 2026-10-31: the second %macro errors, a following
+                // probe: the second %macro errors, a following
                 // invocation runs the FIRST body, execution continues). Same
                 // read-time + flush-time pair as MAUTOSOURCE.
                 session.setMreplace(eqi(t.text, "mreplace"));
@@ -2005,7 +2182,7 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                 // MACRO is valid only at startup of the SAS System or startup of
                 // a SAS process. The SAS option is ignored.` (BLOTKEYWORDS draws
                 // the same shape, WARNING 30-12) and the run continues with the
-                // macro facility still on (oracle probes 2026-10-31). opensas
+                // macro facility still on. opensas
                 // honours that exact shape: warn, ignore, keep expanding. NOT a
                 // D-018 rc-2 gap — real SAS ignores the runtime form too, so
                 // there is no unimplemented behavior to gap.
@@ -2053,7 +2230,48 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                     try diags.report(.err, t.line, "Invalid value for the {s} option.", .{t.text});
                     return;
                 }
+            } else if (eqi(t.text, "sqlgeneration")) {
+                // STAT-FREQ-020: SQLGENERATION= controls in-database SQL
+                // generation for DBMS tables only (S154 ch.47 "In-Database
+                // Computation": "controlled by the SQLGENERATION option, which
+                // you can specify in either a LIBNAME statement or an OPTIONS
+                // statement"). opensas has no DBMS engine — every LIBNAME
+                // DBMS engine is rejected at the statement — so every table a
+                // procedure reads is a SAS data set, where the option has no
+                // effect in SAS either: INERT, results equivalent. The value
+                // grammar is validated (sqlgenerationValue); what it accepts
+                // and rejects was read off a SAS 9.4M9 run.
+                switch (sqlgenerationValue(toks, i + 1)) {
+                    .ok => |n| i += 1 + n,
+                    .missing => {
+                        try diags.report(.err, t.line, "Expect an equal sign and value to follow SAS option SQLGENERATION.", .{});
+                        return;
+                    },
+                    .invalid => |r| {
+                        try diags.report(.err, t.line, "Invalid option value {s} for SAS option SQLGENERATION.", .{try sqlgenerationEcho(a, toks, r.start, r.end)});
+                        return;
+                    },
+                    .unverified => {
+                        sas.diag.markGap();
+                        try diags.report(.err, t.line, "SQLGENERATION= value form is not supported (only name, quoted and parenthesised values were verified)", .{});
+                        return;
+                    },
+                }
+            } else if (eqi(t.text, "cardimage") or eqi(t.text, "errorabend")) {
+                // GH#65 ISS-nocardimage: real SAS 9.4 system options whose ON
+                // half changes results — CARDIMAGE processes source and data
+                // lines as 80-byte card images (long DATALINES records are cut),
+                // ERRORABEND turns an ERROR into an abend. opensas implements
+                // neither, so the truth is "unimplemented" (rc 2), not the
+                // catch-all's "not recognized" (rc 1, a typo's verdict). The
+                // default halves NOCARDIMAGE/NOERRORABEND are inert below.
+                sas.diag.markGap();
+                try diags.report(.err, t.line, "system option {s} is not implemented (only the default NO{s} behaviour is supported)", .{ t.text, t.text });
+                return;
             } else if (isInertOption(t.text)) {
+                // STAT-CONTENTS-001: CENTER/NOCENTER stay inert elsewhere; the
+                // CONTENTS Position listing reads the flag and gaps under CENTER.
+                if (eqi(t.text, "center")) sas.io.global_center = true else if (eqi(t.text, "nocenter")) sas.io.global_center = false;
                 i += 1;
                 i += skipOptionValue(toks, i, t.text);
             } else {
@@ -2078,6 +2296,16 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                 device = toks[j].text;
                 j += 1;
             }
+            if (device) |kind| if (eqi(kind, "temp")) {
+                if (j < toks.len and toks[j].tag != .semicolon and toks[j].tag != .eof) return sas.proc.failGap(diags, toks[1].line, "FILENAME TEMP options are not implemented", .{});
+                try registerTemporaryFilename(a, diags, toks[1].line, toks[1].text);
+                return;
+            };
+            if (device) |kind| if (eqi(kind, "clear")) {
+                if (j < toks.len and toks[j].tag != .semicolon and toks[j].tag != .eof) return diags.fail(error.ParseError, toks[1].line, "FILENAME CLEAR takes no further options", .{});
+                clearFileref(toks[1].text);
+                return;
+            };
             // BUG-filenameconcatnoop: the FILENAME CONCATENATION form
             // `filename ref ('a.txt' 'b.txt');` (Language Reference: Concepts Table 21.5 p.517:
             // "FILENAME statement with concatenation, wildcard, or piping")
@@ -2163,16 +2391,14 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
     // `ods _all_ close`) and the results/graphics/escapechar toggles are
     // accepted-as-listing no-ops — output correctly stays on stdout, and a
     // `ods pdf; … ods pdf close;` wrap around a PROC must still run and print.
-    // OUTPUT routes named typed tables through the capture registry. SELECT,
-    // EXCLUDE and TRACE still fail loud; destination rendering stays inert.
+    // OUTPUT is an independent typed destination. Listing selection and tracing
+    // are driven from named objects in each implemented procedure.
     if (eqi(kw, "ods") and toks.len >= 2 and toks[1].tag == .name) {
         const sub = toks[1].text;
+        if (native_graphics_session) |graphics| try graphics.configure(toks);
+        if (try ods_listing.parse(a, diags, toks)) return;
         if (eqi(sub, "output")) {
             return ods_capture.parse(a, diags, toks);
-        }
-        if (eqi(sub, "select") or eqi(sub, "exclude") or eqi(sub, "trace")) {
-            sas.diag.markGap(); // §5d — same shape as OUTPUT above
-            return diags.fail(error.ParseError, toks[1].line, "ODS {s} is not supported yet", .{sub});
         }
     }
 }
@@ -2188,6 +2414,7 @@ var fileref_count: usize = 0;
 
 fn registerFileref(diags: *sas.diag.Diagnostics, line: usize, name: []const u8, path: []const u8) sas.diag.Error!void {
     for (filerefs[0..fileref_count]) |*f| if (eqi(f.name, name)) { // re-declaration re-binds
+        if (!std.mem.eql(u8, f.path, path)) releaseTemporaryFilename(f.path);
         f.path = path;
         return;
     };
@@ -2202,6 +2429,49 @@ fn registerFileref(diags: *sas.diag.Diagnostics, line: usize, name: []const u8, 
     fileref_count += 1;
 }
 
+// Owned TEMP paths are unique, portable, and live only for this interpretation.
+var temporary_filenames: std.ArrayList([]const u8) = .empty;
+fn releaseTemporaryFilename(path: []const u8) void {
+    const iov = std.Io.Threaded.global_single_threaded.io();
+    for (temporary_filenames.items, 0..) |owned, index| if (std.mem.eql(u8, owned, path)) {
+        Io.Dir.cwd().deleteFile(iov, path) catch {};
+        _ = temporary_filenames.swapRemove(index);
+        return;
+    };
+}
+fn clearFileref(name: []const u8) void {
+    var i: usize = 0;
+    while (i < fileref_count) {
+        if (eqi(name, "_all_") or eqi(filerefs[i].name, name)) {
+            releaseTemporaryFilename(filerefs[i].path);
+            fileref_count -= 1;
+            filerefs[i] = filerefs[fileref_count];
+        } else i += 1;
+    }
+}
+fn cleanupTemporaryFilenames() void {
+    while (temporary_filenames.items.len > 0) {
+        const path = temporary_filenames.items[temporary_filenames.items.len - 1];
+        releaseTemporaryFilename(path);
+    }
+    temporary_filenames = .empty;
+}
+fn registerTemporaryFilename(a: std.mem.Allocator, d: *sas.diag.Diagnostics, line: usize, name: []const u8) sas.diag.Error!void {
+    const iov = std.Io.Threaded.global_single_threaded.io();
+    var dir = Io.Dir.cwd().createDirPathOpen(iov, ".zig-cache/filename-temp", .{}) catch return d.fail(error.ExecError, line, "FILENAME TEMP: cannot create work storage", .{});
+    defer dir.close(iov);
+    var nonce: [16]u8 = undefined;
+    iov.random(&nonce);
+    const hex = std.fmt.bytesToHex(nonce, .lower);
+    const file = dir.createFile(iov, &hex, .{ .exclusive = true }) catch return d.fail(error.ExecError, line, "FILENAME TEMP: cannot create temporary file", .{});
+    file.close(iov);
+    const path = try std.fmt.allocPrint(a, ".zig-cache/filename-temp/{s}", .{hex});
+    errdefer Io.Dir.cwd().deleteFile(iov, path) catch {};
+    clearFileref(name);
+    try temporary_filenames.append(a, path);
+    try registerFileref(d, line, name, path);
+}
+
 fn findFileref(name: []const u8) ?[]const u8 {
     for (filerefs[0..fileref_count]) |f| if (eqi(f.name, name)) return f.path;
     return null;
@@ -2209,6 +2479,7 @@ fn findFileref(name: []const u8) ?[]const u8 {
 
 fn registerFilerefReadTime(name: []const u8, path: []const u8) void {
     for (filerefs[0..fileref_count]) |*f| if (eqi(f.name, name)) {
+        if (!std.mem.eql(u8, f.path, path)) releaseTemporaryFilename(f.path);
         f.path = path;
         return;
     };
@@ -2233,6 +2504,75 @@ fn gapMacroOption(diags: *sas.diag.Diagnostics, line: usize, name: []const u8) !
         break :blk buf[0..name.len];
     } else name;
     try diags.macroErr(line, "system option {s} is not supported", .{uname});
+}
+
+const SqlGenValue = union(enum) { ok: usize, missing, invalid: struct { start: usize, end: usize }, unverified };
+
+/// STAT-FREQ-020: the `= value` of SQLGENERATION, `j` pointing just past the
+/// option name. `.ok` carries the token count consumed (the `=` included);
+/// `.invalid` the value's token range [start, end).
+/// Observed on SAS 9.4M9 (OPTIONS statement): NONE,
+/// DBMS, `''` (reset to the default), `(NONE DBMS='TERADATA')`,
+/// `(DBMS EXCLUDEDB='ORACLE' EXCLUDEPROC="teradata='freq'")` are accepted;
+/// `bogus`, `'bogus'`, `(bogus)`, `(dbms foo='x')` are each
+/// `ERROR 14-12: Invalid option value <VALUE> for SAS option SQLGENERATION.`;
+/// no value is `ERROR 26-12: Expect an equal sign and value`. A value of any
+/// other token class (a number, …) was not observed: `.unverified` — the
+/// caller gaps it rather than guess a class (D-018).
+fn sqlgenerationValue(toks: []const Token, j: usize) SqlGenValue {
+    if (j >= toks.len or toks[j].tag != .eq or j + 1 >= toks.len or toks[j + 1].tag == .semicolon) return .missing;
+    const v = toks[j + 1];
+    const one: SqlGenValue = .{ .invalid = .{ .start = j + 1, .end = j + 2 } };
+    switch (v.tag) {
+        .name => return if (eqi(v.text, "none") or eqi(v.text, "dbms")) .{ .ok = 2 } else one,
+        .string => {
+            const s = std.mem.trim(u8, v.text, " ");
+            return if (s.len == 0 or eqi(s, "none") or eqi(s, "dbms")) .{ .ok = 2 } else one;
+        },
+        .lparen => {
+            var close = j + 2;
+            while (close < toks.len and toks[close].tag != .rparen and toks[close].tag != .semicolon) close += 1;
+            if (close >= toks.len or toks[close].tag != .rparen) return .unverified;
+            const bad: SqlGenValue = .{ .invalid = .{ .start = j + 1, .end = close + 1 } };
+            var k = j + 2;
+            if (k >= close or toks[k].tag != .name or !(eqi(toks[k].text, "none") or eqi(toks[k].text, "dbms"))) return bad;
+            k += 1;
+            while (k < close) {
+                if (k + 2 < close and toks[k].tag == .name and toks[k + 1].tag == .eq and toks[k + 2].tag == .string and
+                    (eqi(toks[k].text, "dbms") or eqi(toks[k].text, "excludedb") or eqi(toks[k].text, "excludeproc")))
+                {
+                    k += 3;
+                } else return bad;
+            }
+            return .{ .ok = close + 1 - j };
+        },
+        else => return .unverified,
+    }
+}
+
+/// The value as SAS echoes it in ERROR 14-12: upper-cased, a lone quoted
+/// value unquoted (`'bogus'` → BOGUS), a group re-spaced (`(DBMS FOO='X')`).
+fn sqlgenerationEcho(a: std.mem.Allocator, toks: []const Token, start: usize, end: usize) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    if (end - start == 1) {
+        try buf.appendSlice(a, toks[start].text);
+    } else for (toks[start..end], start..) |tk, k| {
+        const glue = k == start or toks[k - 1].tag == .lparen or toks[k - 1].tag == .eq or tk.tag == .rparen or tk.tag == .eq;
+        if (!glue) try buf.append(a, ' ');
+        switch (tk.tag) {
+            .lparen => try buf.append(a, '('),
+            .rparen => try buf.append(a, ')'),
+            .eq => try buf.append(a, '='),
+            .string => {
+                try buf.append(a, '\'');
+                try buf.appendSlice(a, tk.text);
+                try buf.append(a, '\'');
+            },
+            else => try buf.appendSlice(a, tk.text),
+        }
+    }
+    for (buf.items) |*c| c.* = std.ascii.toUpper(c.*);
+    return buf.items;
 }
 
 /// The D-014 INERT allowlist for the OPTIONS statement (BUG-optionsstmtswallow):
@@ -2270,6 +2610,10 @@ fn isInertOption(name: []const u8) bool {
         "sortsize",     "memsize",     "realmemsize", "sumsize",    "cpucount",
         "threads",      "nothreads",   "s",          "s2",          "spool",
         "nospool",      "dtreset",     "nodtreset",  "noerrorabend", "replace",
+        // GH#65: NOCARDIMAGE is the SAS 9.4 default and what opensas does —
+        // DATALINES records are never cut or padded to 80-byte card images
+        // (fixture options_nocardimage). CARDIMAGE itself is a loud gap above.
+        "nocardimage",
         // format search order: there are no format catalogs — PROC FORMAT
         // registers into the single global table (format.zig), nothing to search
         "fmtsearch",
@@ -2367,13 +2711,16 @@ fn dataName(a: std.mem.Allocator, toks: []const Token, pos: *usize) sas.diag.Err
     return name;
 }
 
-fn runStep(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, toks: []const Token, g: *Globals, io: ?Io) sas.diag.Error!void {
+fn runStep(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, toks: []const Token, g: *Globals, io: ?Io, reg_session: *?sas.reg.Session, glm_session: *?sas.glm.Session) sas.diag.Error!void {
     if (eqi(toks[0].text, "data")) {
         // header: `data [name] ;`  — a name, else an anonymous output dataset.
         var pos: usize = 1;
-        var name: []const u8 = "_data_";
+        var name: []const u8 = "";
         if (pos < toks.len and toks[pos].tag == .name) {
             name = try dataName(a, toks, &pos); // handles a two-level `libref.member`
+        } else {
+            // `data;` — SAS 9.4 names the data set DATA1, DATA2, ... (DATAn)
+            name = try lib.nextDataN();
         }
         // dataset options on the primary: `data out(keep=x rename=(a=b)); …` — the
         // option tokens (between the parens) are applied to the result after the
@@ -2406,7 +2753,13 @@ fn runStep(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
         // than commitOut's rule (it skips the MODIFY-exempt and new-name cases
         // too): the cost is an unapplied option on a step that already failed,
         // against silently editing rescued data.
-        if (!diags.hasStepErrors()) {
+        // GATEFIX-1: the exception is a member the stopped step CREATED. SAS 9.4
+        // applies the DATA-statement options to it (`data c4(keep=fa); length
+        // fa $3 fb 8; goto nowhere;` -> 1 variable; `data c8(rename=(fa=ga)
+        // drop=fb); length fa $3 fb 8; k=1; goto nowhere;` -> ga k), and
+        // `res.created` names exactly those — never a survivor.
+        const step_ok = !diags.hasStepErrors();
+        if (step_ok or res.created.len > 0) {
             // BUG-modifydsoptdescriptor / BUG-modifydsoptwhere: a MODIFY master
             // is FROZEN against DATA-statement data set options — its descriptor
             // (KEEP=/DROP=/RENAME=) and its ROWS (WHERE=, which was permanently
@@ -2421,7 +2774,7 @@ fn runStep(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
             // lookup modifyFrozenMaster compares with, so there is no second
             // name-normalising predicate here to drift out of step with it.
             const master: ?*sas.dataset.Dataset = if (res.modify_master) |mm| lib.find(mm) else null;
-            if (opt_toks.len > 0) if (lib.find(name)) |ds| {
+            if (opt_toks.len > 0 and (step_ok or res.wasCreated(name))) if (lib.find(name)) |ds| {
                 const toks_out = if (master != null and master.? == ds) try stripMasterOptions(a, opt_toks) else opt_toks;
                 try sas.io.applyDatasetOptionsRefs(a, ds, toks_out, diags, false, res.refs); // OUTPUT dataset options: DKROCOND=WARN
             };
@@ -2430,13 +2783,13 @@ fn runStep(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
             // the same per-OUTPUT (not per-step) rule exec.zig applies for
             // p.260's Example 8. Only a name that resolves to the master itself
             // is frozen, which the pointer test below still catches.
-            for (extras.items) |x| if (x.opt_toks.len > 0) if (lib.find(x.name)) |ds| {
+            for (extras.items) |x| if (x.opt_toks.len > 0 and (step_ok or res.wasCreated(x.name))) if (lib.find(x.name)) |ds| {
                 const toks_out = if (master != null and master.? == ds) try stripMasterOptions(a, x.opt_toks) else x.opt_toks;
                 try sas.io.applyDatasetOptionsRefs(a, ds, toks_out, diags, false, res.refs);
             };
         }
     } else {
-        try runProc(a, out, lib, diags, toks, g);
+        try runProc(a, out, lib, diags, toks, g, reg_session, glm_session);
     }
 }
 
@@ -2465,16 +2818,18 @@ const DataOut = struct { name: []const u8, opt_toks: []const Token };
 /// gates deliberately keep RETURNING rather than erroring: an error out of
 /// `ex.run` propagates past `interpret`'s `writeLibOutputs` call, which would
 /// throw away every EARLIER step's disk output too.
-fn commitOut(a: std.mem.Allocator, lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, name: []const u8, ds: *sas.dataset.Dataset, stopped: bool) sas.diag.Error!void {
+/// Returns true when the member was registered (false: withheld, the survivor stays).
+fn commitOut(a: std.mem.Allocator, lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, name: []const u8, ds: *sas.dataset.Dataset, stopped: bool) sas.diag.Error!bool {
     if (stopped and try memberExists(lib, name)) {
         const qual = if (std.mem.indexOfScalar(u8, name, '.') != null)
             name
         else
             try std.fmt.allocPrint(a, "work.{s}", .{name});
         try diags.warn(0, "Data set {s} was not replaced because this step was stopped", .{try std.ascii.allocUpperString(a, qual)});
-        return;
+        return false;
     }
     try lib.put(name, ds);
+    return true;
 }
 
 /// Is there already a data set of this name — in the Library, or on disk under a
@@ -2498,7 +2853,19 @@ fn memberExists(lib: *sas.exec.Library, name: []const u8) error{OutOfMemory}!boo
 /// executor's OWN `modify_names` AFTER `expandPrefixes`, never re-derived from
 /// the tokens, so the caller's descriptor freeze cannot disagree with
 /// exec.zig's (BUG-modifydsoptdescriptor).
-const DataResult = struct { refs: []const []const u8, modify_master: ?[]const u8 = null };
+/// `created` (GATEFIX-1) lists the outputs a STOPPED step registered as NEW
+/// members — empty for a clean step and for a MODIFY step — so the caller can
+/// apply their DATA-statement options without ever touching a withheld survivor.
+const DataResult = struct {
+    refs: []const []const u8,
+    modify_master: ?[]const u8 = null,
+    created: []const []const u8 = &.{},
+
+    fn wasCreated(self: DataResult, name: []const u8) bool {
+        for (self.created) |c| if (c.ptr == name.ptr and c.len == name.len) return true;
+        return false;
+    }
+};
 
 fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, body_in: []const Token, name: []const u8, io: ?Io, extras: []const DataOut) sas.diag.Error!DataResult {
     // GAP-liststmt: a statement-initial `list;` (echo the current input record
@@ -2555,8 +2922,9 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
     // silent row loss BUG-modifybynomatch (§4 of audit-errhaltclass) exists to
     // prevent — that site reports `.err` and continues on purpose.
     const stopped = diags.hasStepErrors() and ex.modify_names == null;
-    for (extras, 0..) |x, i| try commitOut(a, lib, diags, x.name, xds[i], stopped);
-    if (!eqi(name, "_null_")) try commitOut(a, lib, diags, name, ds, stopped);
+    var created: std.ArrayList([]const u8) = .empty;
+    for (extras, 0..) |x, i| if (try commitOut(a, lib, diags, x.name, xds[i], stopped) and stopped) try created.append(a, x.name);
+    if (!eqi(name, "_null_")) if (try commitOut(a, lib, diags, name, ds, stopped) and stopped) try created.append(a, name);
     // BUG-dropoptfalsewarn: hand the step's FULL PDV name set to the
     // output-option "never been referenced" check — the same set the
     // STATEMENT path validates against (exec.assertReferenced). Without it
@@ -2566,6 +2934,7 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
     for (pdv.vars.items) |v| try refs.append(a, v.name);
     return .{
         .refs = refs.items,
+        .created = created.items,
         // exec.zig's own post-expandPrefixes value — the single source of truth
         // for "which dataset is the MODIFY master" (BUG-modifydsoptdescriptor).
         .modify_master = if (ex.modify_names) |m| (if (m.len > 0) m[0] else null) else null,
@@ -2694,11 +3063,16 @@ fn lengthVars(a: std.mem.Allocator, body: []const Token, diags: *sas.diag.Diagno
         if (boundary and body[i].tag == .name and (eqi(body[i].text, "set") or
             eqi(body[i].text, "merge") or eqi(body[i].text, "update") or eqi(body[i].text, "modify")))
             saw_input = true;
-        if (boundary and body[i].tag == .name and eqi(body[i].text, "length")) {
+        // `Length = expr;` is an assignment to a variable NAMED Length (the
+        // parser's statement-position `IDENT =` rule), not a LENGTH statement:
+        // scanning it as one never consumed the `=` and spun forever.
+        const kw_is_target = i + 1 < body.len and body[i + 1].tag == .eq;
+        if (boundary and !kw_is_target and body[i].tag == .name and eqi(body[i].text, "length")) {
             i += 1; // past `length`
             const stmt_start = list.items.len; // BUG-varorder: this statement's vars
             const late = saw_declaring;
             while (i < body.len and body[i].tag != .semicolon) {
+                const group_at = i;
                 const group_start = list.items.len;
                 while (i < body.len and body[i].tag == .name) {
                     const first = body[i].text;
@@ -2747,15 +3121,21 @@ fn lengthVars(a: std.mem.Allocator, body: []const Token, diags: *sas.diag.Diagno
                 } else {
                     for (list.items[group_start..]) |*dv| dv.len = declared_len; // numeric byte-length → truncate-on-store (GH#46)
                 }
+                // A token no LENGTH group can start with: leave it to the
+                // parser, which reports it; never spin on it here.
+                if (i == group_at) break;
             }
-            for (list.items[stmt_start..]) |*dv| dv.late = late; // BUG-varorder
+            for (list.items[stmt_start..]) |*dv| {
+                dv.late = late; // BUG-varorder
+                dv.after_set = saw_input; // STAT-PDVORDER-001
+            }
             continue;
         }
         // `attrib v1 v2 label='…' length=[$]n format=f …;` — the length= option must
         // seed the PDV var's type/length exactly like a LENGTH statement, so a char
         // var declared only via ATTRIB (ISS-attriblength: e.g. an `if 0;` shell
         // dataset) is Char n, not Char 1, and its assignments don't truncate to 1.
-        if (boundary and body[i].tag == .name and eqi(body[i].text, "attrib")) {
+        if (boundary and !kw_is_target and body[i].tag == .name and eqi(body[i].text, "attrib")) {
             i += 1; // past `attrib`
             const stmt_start = list.items.len; // BUG-varorder
             const late = saw_declaring;
@@ -2847,7 +3227,10 @@ fn lengthVars(a: std.mem.Allocator, body: []const Token, diags: *sas.diag.Diagno
                     try splitAfterSet(a, &list, group_start, saw_input);
                 }
             }
-            for (list.items[stmt_start..]) |*dv| dv.late = late; // BUG-varorder
+            for (list.items[stmt_start..]) |*dv| {
+                dv.late = late; // BUG-varorder
+                dv.after_set = saw_input; // STAT-PDVORDER-001
+            }
             continue;
         }
         i += 1;
@@ -2863,6 +3246,10 @@ fn lengthVars(a: std.mem.Allocator, body: []const Token, diags: *sas.diag.Diagno
     if (saw_input) for (list.items) |*dv| {
         dv.late = dv.type == .char and dv.len > 0 and dv.after_input;
     };
+    // STAT-PDVORDER-001: exec's declare walk seeds a decl at its LENGTH
+    // statement's position (exec.planWalkDecls narrows a decl before the first
+    // SET to the pre-input prefix).
+    for (list.items) |*dv| dv.walk_pos = true;
     return list.items;
 }
 
@@ -2961,26 +3348,77 @@ fn sortInPlaceTarget(toks: []const Token) ?[]const u8 {
 
 /// Dispatch a `proc <name> …; … run;` step by name. Each proc hand-parses its
 /// own tokens (parser.zig is A2's) — SORT lives in proc.zig; PRINT is below.
-fn runProc(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, toks: []const Token, g: *Globals) sas.diag.Error!void {
+fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, toks: []const Token, g: *Globals, reg_session: *?sas.reg.Session, glm_session: *?sas.glm.Session) sas.diag.Error!void {
     if (toks.len < 2 or toks[1].tag != .name) {
         failLoud("PROC name missing or unrecognized", .{});
         return;
     }
     const proc = toks[1].text;
-    const pcx: sas.proc.ProcCtx = .{ .arena = a, .lib = lib, .diags = diags, .capture = &ods_capture };
+    defer ods_listing.endProc();
+    // STAT-NAMERANGE-001: `data=d(keep=a--b)` (every procedure) and the Base
+    // procedures' VAR/BY/CLASS... lists (`proc print; var a--b;`) used to take
+    // only the endpoints silently — loud gap until resolved. The STAT
+    // procedures resolve their lists in stat/variable_lists.zig.
+    const base_lists = for ([_][]const u8{ "print", "means", "summary", "sort", "transpose", "tabulate", "report", "compare", "rank", "standard", "export", "append", "datasets", "contents", "delete" }) |b| {
+        if (eqi(proc, b)) break true;
+    } else false;
+    const resolved: []const []const u8 = if (eqi(proc, "print")) &.{ "var", "id" } else if (eqi(proc, "means")) &.{"var"} else &.{};
+    try sas.parser.nameRangeGuard(toks, diags, !base_lists, resolved);
+    var discard: std.ArrayList(u8) = .empty;
+    // STAT-CALIS-003: CALIS tests its tables itself (calis_groups.zig) and
+    // fails loud on any selection it cannot honour.
+    const routed = eqi(proc, "univariate") or eqi(proc, "corr") or eqi(proc, "ttest") or eqi(proc, "npar1way") or eqi(proc, "mixed") or eqi(proc, "contents") or eqi(proc, "genmod") or eqi(proc, "calis") or eqi(proc, "freq");
+    // STAT-CONTENTS-001: DATASETS' CONTENTS statement produces the same ODS
+    // tables but does not route them — a filtered listing would drop it silently.
+    if (eqi(proc, "datasets") and ods_listing.open and ods_listing.filtered() and ods_listing.overall != .none and ods_listing.destination != .none and procHasStmt(toks, "contents"))
+        return sas.proc.failGap(diags, 0, "ODS SELECT/EXCLUDE routing of the PROC DATASETS CONTENTS statement is not implemented", .{});
+    if (ods_listing.trace != null and !routed and ods_listing.accepts(proc))
+        return sas.proc.failGap(diags, 0, "ODS TRACE: object metadata is not implemented for PROC {s}", .{proc});
+    // STAT-ODSSEL-001: a procedure that does not route its listing objects
+    // cannot honour an ODS SELECT/EXCLUDE list of object names: its listing
+    // is held back and, when it printed anything, the step fails loudly
+    // instead of listing nothing (SELECT) or everything (EXCLUDE). The Base
+    // reporting procedures below produce only Print, Summary, Report, Table
+    // and SQL_Results, none of them a selectable name, so dropping (SELECT)
+    // or keeping (EXCLUDE) their whole listing is what SAS 9.4 does (verified,
+    // STAT-ODSSEL-001 runs: PRINT, MEANS, REPORT, TABULATE, SQL).
+    const whole_listing = for ([_][]const u8{ "print", "means", "summary", "report", "tabulate", "sql" }) |b| {
+        if (eqi(proc, b)) break true;
+    } else false;
+    // CANDISC, HPCANDISC, DISCRIM and ACECLUS test each table against the
+    // list themselves; their EXCLUDE listings are SAS-verified fixtures, their
+    // SELECT listings are not (they used to print nothing), so SELECT stays loud.
+    const self_excluding = for ([_][]const u8{ "candisc", "hpcandisc", "discrim", "aceclus" }) |b| {
+        if (eqi(proc, b)) break true;
+    } else false;
+    const selecting = ods_listing.overall == .select or ods_listing.destination == .select;
+    const unrouted_named = !routed and !whole_listing and ods_listing.open and ods_listing.named() and !(self_excluding and !selecting) and
+        // A list of graph names only leaves the tables as before: SELECT
+        // drops them, EXCLUDE keeps them (graphs route in graphics_svg.zig).
+        !ods_listing.onlyGraphs();
+    const visible = if (routed) ods_listing.open else !unrouted_named and ods_listing.accepts(proc);
+    const out = if (visible) listing_out else &discard;
+    const graph_sink = if (native_graphics_session) |graphics| graphics.sink() else null;
+    const pcx: sas.proc.ProcCtx = .{ .resolve_fileref = &findFileref, .arena = a, .lib = lib, .diags = diags, .capture = &ods_capture, .listing = &ods_listing, .listing_titles = if (eqi(proc, "freq") or eqi(proc, "contents")) g else null, .univariate_plot_sink = graph_sink, .graphics = if (graph_sink != null) native_graphics_session else null, .graph_title = g.titles[0], .page_titles = g };
+    if (native_graphics_session) |graphics| graphics.clear();
     // TITLE/FOOTNOTE print with the report procs (a listing), not with SORT or
     // TRANSPOSE (which produce a dataset, no page). Titles atop, footnotes below.
     // SUMMARY inverts MEANS: it lists (and so prints titles) only when PRINT is
     // given (BUG-summarydefaultprint).
-    const listing = eqi(proc, "print") or eqi(proc, "means") or
-        eqi(proc, "report") or eqi(proc, "tabulate") or eqi(proc, "compare") or
-        eqi(proc, "univariate") or eqi(proc, "contents") or (eqi(proc, "corr") and !procHasKw(toks, "noprint")) or
+    // NOPRINT leaves no page: real SAS 9.4 writes nothing to the listing for
+    // `title 'T'; proc univariate noprint; ...` or `proc means noprint; ...`,
+    // with or without an OUTPUT data set or ODS graphs.
+    const listing = eqi(proc, "print") or (eqi(proc, "means") and !procHasKw(toks, "noprint")) or
+        eqi(proc, "report") or eqi(proc, "tabulate") or (eqi(proc, "compare") and !procHasKw(toks, "noprint")) or
+        (eqi(proc, "univariate") and !procHasKw(toks, "noprint")) or eqi(proc, "contents") or (eqi(proc, "reg") and !procHasKw(toks, "noprint")) or (eqi(proc, "corr") and !procHasKw(toks, "noprint")) or
         (eqi(proc, "summary") and procHasKw(toks, "print"));
     // BUG-byvaltitle: a TITLE/FOOTNOTE carrying #BYVAL/#BYVAR is re-resolved
     // per BY group, so PROC PRINT then owns its title/footnote emission
     // (substituted per group in printTable); otherwise titles stamp once here.
     const print_bysubst = eqi(proc, "print") and g.hasBySubst();
+    const titles_start = out.items.len;
     if (listing and !print_bysubst) try g.emitTitles(a, out);
+    const titles_end = out.items.len;
 
     if (eqi(proc, "sort")) {
         // GH#15: PROC SORT with no OUT= (or OUT= the source) sorts the source
@@ -2993,15 +3431,906 @@ fn runProc(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
         try printProc(a, out, lib, diags, toks, if (print_bysubst) g else null);
     } else if (eqi(proc, "means") or eqi(proc, "summary")) {
         try sas.proc.runMeans(pcx, out, toks);
+    } else if (eqi(proc, "ttest")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.ttest.runTtest(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "plm")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.plm.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "npar1way")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.npar1way.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "glimmix")) {
+        try sas.glimmix.run(pcx, toks);
+    } else if (eqi(proc, "phreg")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.phreg.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "mixed")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.mixed.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "stdize")) {
+        var body: std.ArrayList(u8) = .empty;
+        var stdize_context = pcx;
+        stdize_context.listing_titles = g; // titles repeat before every BY group
+        try sas.stdize.run(stdize_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "distance")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.distance.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "corresp")) {
+        var body: std.ArrayList(u8) = .empty;
+        var corresp_context = pcx;
+        corresp_context.listing_titles = g; // titles repeat before every BY group
+        try sas.corresp.run(corresp_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "orthoreg")) {
+        // Titles and BY lines are emitted per BY group by the procedure.
+        var orthoreg_context = pcx;
+        orthoreg_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.orthoreg.run(orthoreg_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "lattice")) {
+        // Titles and BY lines are emitted per BY group by the procedure.
+        var lattice_context = pcx;
+        lattice_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.lattice.run(lattice_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "kde")) {
+        var body: std.ArrayList(u8) = .empty;
+        const result = sas.kde.run(pcx, &body, toks); // tables printed before a run-time error stay
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+        try result;
+    } else if (eqi(proc, "inbreed")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.inbreed.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "cancorr")) {
+        var body: std.ArrayList(u8) = .empty;
+        var cancorr_context = pcx;
+        cancorr_context.listing_titles = g; // titles repeat before every page
+        try sas.cancorr.run(cancorr_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "candisc")) {
+        // Titles and BY lines are emitted per listing page by the procedure.
+        var candisc_context = pcx;
+        candisc_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.candisc.run(candisc_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "cluster")) {
+        // Titles and BY lines are emitted per BY group by the procedure.
+        var cluster_context = pcx;
+        cluster_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.cluster.run(cluster_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "prinqual")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.prinqual.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "krige2d")) {
+        var body: std.ArrayList(u8) = .empty;
+        var krige2d_context = pcx;
+        krige2d_context.listing_titles = g; // titles repeat before every page
+        try sas.krige2d.run(krige2d_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "rmstreg")) {
+        // Writes straight to `out`: SAS keeps BY pages printed before a step ERROR.
+        var rmstreg_context = pcx;
+        rmstreg_context.listing_titles = g;
+        const rmstreg_start = out.items.len;
+        try sas.rmstreg.run(rmstreg_context, out, toks);
+        if (out.items.len > rmstreg_start) try g.emitFootnotes(a, out);
+    } else if (eqi(proc, "surveyphreg")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.surveyphreg.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "seqtest")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.seqtest.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "hpprincomp")) {
+        // Titles and BY lines are emitted per page by the procedure.
+        var hpprincomp_context = pcx;
+        hpprincomp_context.listing_titles = g;
+        // Writes straight to `out`: SAS keeps the tables printed before an
+        // all-observations-missing ERROR.
+        try sas.hpprincomp.run(hpprincomp_context, out, toks);
+    } else if (eqi(proc, "hpreg")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.hpreg.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "robustreg")) {
+        // Titles and BY lines are emitted per page by the procedure.
+        var robustreg_context = pcx;
+        robustreg_context.listing_titles = g;
+        const robustreg_start = out.items.len;
+        try sas.robustreg.run(robustreg_context, out, toks);
+        if (out.items.len > robustreg_start) try g.emitFootnotes(a, out);
+    } else if (eqi(proc, "icphreg")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.icphreg.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "nlmixed")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.nlmixed.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "catmod")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.catmod.runStep(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "fastclus")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.fastclus.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "varclus")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.varclus.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "hplogistic")) {
+        // Titles, BY lines and footnotes are emitted by the procedure.
+        var hplogistic_context = pcx;
+        hplogistic_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.hplogistic.run(hplogistic_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "causaltrt")) {
+        var body: std.ArrayList(u8) = .empty;
+        // SAS prints the Model Information table before a data error.
+        sas.causaltrt.run(pcx, &body, toks) catch |err| {
+            if (body.items.len > 0) {
+                try g.emitTitles(a, out);
+                try out.appendSlice(a, body.items);
+            }
+            return err;
+        };
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "causalgraph")) {
+        // Titles are emitted per page by the procedure.
+        var causalgraph_context = pcx;
+        causalgraph_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        // SAS prints the DirectedCycles tables before a cycle error
+        // (STAT-CAUSALGRAPH-009): `keep` keeps that partial listing.
+        var causalgraph_keep = false;
+        sas.causalgraph.runKeeping(causalgraph_context, &body, toks, &causalgraph_keep) catch |e| {
+            if (causalgraph_keep) try out.appendSlice(a, body.items);
+            return e;
+        };
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "psmatch")) {
+        // Titles and BY lines are emitted per page by the procedure.
+        var psmatch_context = pcx;
+        psmatch_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.psmatch.run(psmatch_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "hpmixed")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.hpmixed.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "stepdisc")) {
+        // Titles and BY lines are emitted per listing page by the procedure.
+        var stepdisc_context = pcx;
+        stepdisc_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.stepdisc.run(stepdisc_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "tree")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.tree.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "plan")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.plan.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            // STAT-PLAN-002 (verified SAS 9.4): every plan page repeats the
+            // titles after the page's leading blank line.
+            var tl: std.ArrayList(u8) = .empty;
+            try g.emitTitles(a, &tl);
+            if (tl.items.len > 0) {
+                const page = "\nThe PLAN Procedure\n";
+                const with = try std.mem.concat(a, u8, &.{ "\n", tl.items, page });
+                body.items = try std.mem.replaceOwned(u8, a, body.items, page, with);
+            }
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "glmpower")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.glmpower.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "loess")) {
+        var body: std.ArrayList(u8) = .empty;
+        var lcx = pcx; // every LOESS table is its own page: titles repeat
+        lcx.listing_titles = g;
+        try sas.loess.run(lcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "aceclus")) {
+        var aceclus_context = pcx; // titles and BY lines are emitted per BY group
+        aceclus_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.aceclus.run(aceclus_context, &body, toks);
+        if (body.items.len > 0) {
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "mds")) {
+        // Titles and BY lines are emitted per page by the procedure.
+        var mds_context = pcx;
+        mds_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.mds.run(mds_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "iclifetest")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.iclifetest.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "seqdesign")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.seqdesign.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "variogram")) {
+        var body: std.ArrayList(u8) = .empty;
+        var variogram_context = pcx;
+        variogram_context.listing_titles = g; // titles repeat before every page
+        try sas.variogram.run(variogram_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "quantselect")) {
+        var body: std.ArrayList(u8) = .empty;
+        defer if (body.items.len > 0) {
+            g.emitTitles(a, out) catch {};
+            out.appendSlice(a, body.items) catch {};
+            g.emitFootnotes(a, out) catch {};
+        };
+        try sas.quantselect.run(pcx, &body, toks);
+    } else if (eqi(proc, "sim2d")) {
+        var body: std.ArrayList(u8) = .empty;
+        var sim2d_context = pcx;
+        sim2d_context.listing_titles = g; // titles repeat before every page
+        try sas.sim2d.run(sim2d_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "gam")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.gam.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "pls")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.pls.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "transreg")) {
+        var body: std.ArrayList(u8) = .empty;
+        var transreg_context = pcx;
+        transreg_context.listing_titles = g; // titles repeat before every BY group
+        try sas.transreg.run(transreg_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "irt")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.irt.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "calis")) {
+        var body: std.ArrayList(u8) = .empty;
+        var calis_context = pcx;
+        calis_context.listing_titles = g; // titles repeat before every page
+        try sas.calis.run(calis_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "hpquantselect")) {
+        var body: std.ArrayList(u8) = .empty;
+        defer if (body.items.len > 0) {
+            g.emitTitles(a, out) catch {};
+            out.appendSlice(a, body.items) catch {};
+            g.emitFootnotes(a, out) catch {};
+        };
+        var hpquantselect_context = pcx;
+        hpquantselect_context.listing_titles = g; // titles repeat before the BY page
+        try sas.hpquantselect.run(hpquantselect_context, &body, toks);
+    } else if (eqi(proc, "spp")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.spp.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "hppls")) {
+        // Titles and BY lines are emitted per page by the procedure, which
+        // writes straight to `out`: SAS keeps the HP header tables printed
+        // before a BY-order or no-valid-observations ERROR.
+        var hppls_context = pcx;
+        hppls_context.listing_titles = g;
+        try sas.hppls.run(hppls_context, out, toks);
+    } else if (eqi(proc, "hpcandisc")) {
+        // Titles and BY lines are emitted per listing page by the procedure.
+        var hpcandisc_context = pcx;
+        hpcandisc_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        // An empty input prints its Performance / Data Access tables before
+        // the error (SAS 9.4), so the body is kept on error too.
+        sas.hpcandisc.run(hpcandisc_context, &body, toks) catch |e| {
+            try out.appendSlice(a, body.items);
+            return e;
+        };
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "gampl")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.gampl.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "lifetest")) {
+        var body: std.ArrayList(u8) = .empty;
+        var lifetest_context = pcx;
+        lifetest_context.listing_titles = g; // titles repeat on every page
+        try sas.lifetest.run(lifetest_context, &body, toks);
+        if (body.items.len > 0) {
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "bglimm")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.bglimm.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "mcmc")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.mcmc.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "bchoice")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.bchoice.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "hpfmm")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.hpfmm.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "hpsplit")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.hpsplit.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "adaptivereg")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.adaptivereg.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "quantlife")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.quantlife.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "fmm")) {
+        // Deferred: BY groups listed before a group that stops the step keep
+        // their output (STAT-FMM-001, SAS probe X2).
+        var body: std.ArrayList(u8) = .empty;
+        defer if (body.items.len > 0) {
+            g.emitTitles(a, out) catch {};
+            out.appendSlice(a, body.items) catch {};
+            g.emitFootnotes(a, out) catch {};
+        };
+        try sas.fmm.run(pcx, &body, toks);
+    } else if (eqi(proc, "causalmed")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.causalmed.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            // STAT-CAUSALMED-003 (SAS 9.4 probe): every page repeats the
+            // titles after the page's leading blank line.
+            var tl: std.ArrayList(u8) = .empty;
+            try g.emitTitles(a, &tl);
+            const with = if (tl.items.len > 0) try std.mem.concat(a, u8, &.{ "\n", tl.items }) else "";
+            body.items = try std.mem.replaceOwned(u8, a, body.items, sas.causalmed.page_mark, with);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "boxplot")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.boxplot.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "surveyselect")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.surveyselect.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "simnormal") or eqi(proc, "simnorm")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.simnormal.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "surveyimpute")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.surveyimpute.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "discrim")) {
+        // Titles and BY lines are emitted per listing page by the procedure.
+        var discrim_context = pcx;
+        discrim_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.discrim.run(discrim_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "hpnlmod")) {
+        // Titles are emitted per BY page (and centered under CENTER) by the procedure.
+        var hpnlmod_context = pcx;
+        hpnlmod_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.hpnlmod.run(hpnlmod_context, &body, toks);
+        if (body.items.len > 0) {
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "hplmixed")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.hplmixed.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "hpgenselect")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.hpgenselect.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "tpspline")) {
+        // Titles and BY lines are emitted per page by the procedure.
+        var tpspline_context = pcx;
+        tpspline_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.tpspline.run(tpspline_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "modeclus")) {
+        // Titles and BY lines are emitted per page by the procedure.
+        var modeclus_context = pcx;
+        modeclus_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.modeclus.run(modeclus_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "rsreg")) {
+        // Writes straight to `out`: SAS keeps pages printed before a step ERROR.
+        var rsreg_context = pcx;
+        rsreg_context.listing_titles = g;
+        const rsreg_start = out.items.len;
+        try sas.rsreg.run(rsreg_context, out, toks);
+        if (out.items.len > rsreg_start) try g.emitFootnotes(a, out);
+    } else if (eqi(proc, "score")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.score.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "nested")) {
+        // Titles and BY lines are emitted per BY group by the procedure.
+        var nested_context = pcx;
+        nested_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.nested.run(nested_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "factor")) {
+        var body: std.ArrayList(u8) = .empty;
+        var factor_context = pcx;
+        factor_context.listing_titles = g; // titles repeat before every page (STAT-SCORE-006)
+        try sas.factor.run(factor_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "surveylogistic")) {
+        var body: std.ArrayList(u8) = .empty;
+        var survey_context = pcx;
+        survey_context.listing_titles = g; // titles repeat before every BY group
+        try sas.surveylogistic.run(survey_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "gee")) {
+        var body: std.ArrayList(u8) = .empty;
+        var gee_context = pcx;
+        gee_context.listing_titles = g; // titles repeat before every BY group
+        // SAS prints Model Information before a data ERROR (no valid
+        // observations, unequal frequencies): flush what was rendered.
+        sas.gee.run(gee_context, &body, toks) catch |err| {
+            if (body.items.len > 0) {
+                try g.emitTitles(a, out);
+                try out.appendSlice(a, body.items);
+            }
+            return err;
+        };
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "nlin")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.nlin.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "princomp")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.princomp.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "surveyfreq")) {
+        var body: std.ArrayList(u8) = .empty;
+        var surveyfreq_context = pcx;
+        surveyfreq_context.listing_titles = g; // titles repeat before every BY group
+        try sas.surveyfreq.run(surveyfreq_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "glmselect")) {
+        var body: std.ArrayList(u8) = .empty;
+        sas.glmselect.run(pcx, &body, toks) catch |e| {
+            // STAT-COMMON-023: SAS prints Model Information before some EFFECT errors.
+            if (body.items.len > 0) try out.appendSlice(a, body.items);
+            return e;
+        };
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "quantreg")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.quantreg.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "varcomp")) {
+        // Titles and BY lines are emitted per BY group by the procedure.
+        var varcomp_context = pcx;
+        varcomp_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.varcomp.run(varcomp_context, &body, toks);
+        try out.appendSlice(a, body.items);
+    } else if (eqi(proc, "lifereg")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.lifereg.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "multtest")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.multtest.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "mianalyze")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.mianalyze.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "stdrate")) {
+        var body: std.ArrayList(u8) = .empty;
+        var stdrate_context = pcx;
+        stdrate_context.listing_titles = g; // titles repeat before every page
+        sas.stdrate.run(stdrate_context, &body, toks) catch |err| {
+            // The BY groups listed before a failing group stay printed
+            // (STAT-STDRATE-001, SAS 9.4 reference run: unmatched REFDATA= group);
+            // a loud gap prints no partial listing.
+            if (body.items.len > 0 and !sas.diag.gapHit()) {
+                try g.emitTitles(a, out);
+                try out.appendSlice(a, body.items);
+            }
+            return err;
+        };
+        if (body.items.len > 0) {
+            // FOOTNOTE lines are placed at each page bottom by sas.stdrate.
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+        }
+    } else if (eqi(proc, "surveymeans")) {
+        var body: std.ArrayList(u8) = .empty;
+        var survey_context = pcx;
+        survey_context.listing_titles = g; // titles repeat before every BY group
+        try sas.surveymeans.run(survey_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "surveyreg")) {
+        var body: std.ArrayList(u8) = .empty;
+        var survey_context = pcx;
+        survey_context.listing_titles = g; // titles repeat before every BY group
+        try sas.surveyreg.run(survey_context, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "power")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.power.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "logistic")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.logistic.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "genmod")) {
+        var body: std.ArrayList(u8) = .empty;
+        sas.genmod.run(pcx, &body, toks) catch |e| {
+            // STAT-COMMON-024: SAS prints the listing before EFFECTPLOT errors.
+            if (body.items.len > 0) {
+                try g.emitTitles(a, out);
+                try out.appendSlice(a, body.items);
+                try g.emitFootnotes(a, out);
+            }
+            return e;
+        };
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "probit")) {
+        var body: std.ArrayList(u8) = .empty;
+        try sas.probit.run(pcx, &body, toks);
+        if (body.items.len > 0) {
+            try g.emitTitles(a, out);
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
     } else if (eqi(proc, "corr")) {
         try sas.corr.run(pcx, out, toks);
+    } else if (eqi(proc, "sgscatter")) {
+        var scatter_context = pcx;
+        scatter_context.graphics = native_graphics_session;
+        try sas.sgscatter.run(scatter_context, toks);
+    } else if (eqi(proc, "glmmod")) {
+        var glmmod_context = pcx;
+        glmmod_context.listing_titles = g;
+        var body: std.ArrayList(u8) = .empty;
+        try sas.glmmod.run(glmmod_context, &body, toks);
+        if (body.items.len > 0) {
+            try out.appendSlice(a, body.items);
+            try g.emitFootnotes(a, out);
+        }
+    } else if (eqi(proc, "mi")) {
+        var mi_context = pcx; mi_context.listing_titles = g; try sas.mi.run(mi_context, out, toks);
+    } else if (eqi(proc, "anova")) {
+        var anova_context = pcx; anova_context.listing_titles = g; try sas.anova.runStep(anova_context, out, toks);
+    } else if (eqi(proc, "glm")) {
+        var glm_context = pcx;
+        if (@hasField(sas.proc.ProcCtx, "listing_titles")) glm_context.listing_titles = g;
+        const spec = try sas.glm.parse(glm_context, toks);
+        try sas.glm.execute(glm_context, out, spec);
+        var closes = false;
+        for (toks, 0..) |token, i| if ((i == 0 or toks[i-1].tag == .semicolon) and token.tag == .name and eqi(token.text,"quit")) { closes = true; };
+        if (!closes and try sas.glm.canContinue(glm_context, spec)) glm_session.* = .{ .spec = spec };
+        if (!procHasKw(toks, "noprint")) try g.emitFootnotes(a, out);
+    } else if (eqi(proc, "reg")) {
+        const spec = try sas.reg.parse(pcx, toks);
+        try sas.reg.execute(pcx, out, spec);
+        var closes = false;
+        for(toks,0..) |tok,i| if((i==0 or toks[i-1].tag==.semicolon) and tok.tag==.name and eqi(tok.text,"quit")) { closes=true; };
+        if (spec.by.len == 0 and !closes) reg_session.* = .{ .spec = spec };
     } else if (eqi(proc, "freq")) {
         // FREQ owns PROC versus TABLES NOPRINT semantics. Stamp only an
         // actual listing, without mistaking option values or variable names.
+        // FREQ emits the title stack per visible group, including BY substitution.
         var body: std.ArrayList(u8) = .empty;
         try sas.proc.runFreq(pcx, &body, toks);
         if (body.items.len > 0) {
-            try g.emitTitles(a, out);
             try out.appendSlice(a, body.items);
             try g.emitFootnotes(a, out);
         }
@@ -3046,8 +4375,14 @@ fn runProc(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
         failLoud("PROC {s} is not supported", .{proc});
     }
 
+    if (native_graphics_session) |graphics| try graphics.flush();
+    try sas.listing_center.disclose(diags, proc, out.items.len > titles_end); // STAT-CENTER-001
     try ods_capture.finish(lib, diags);
-    if (listing and !print_bysubst) try g.emitFootnotes(a, out);
+    if (unrouted_named and discard.items.len > titles_end)
+        return sas.proc.failGap(diags, 0, "ODS SELECT/EXCLUDE of individual output objects is not implemented for PROC {s}; its listing was not printed", .{proc});
+    if (ods_listing.filtered() and out.items.len == titles_end) {
+        out.shrinkRetainingCapacity(titles_start);
+    } else if (listing and !print_bysubst) try g.emitFootnotes(a, out);
 }
 
 const PrintOpts = struct {
@@ -3065,6 +4400,55 @@ const PrintOpts = struct {
     // per-print format overrides from a `format v fmt.;` statement (parallel arrays).
     fmt_names: ?[]const []const u8 = null,
     fmt_specs: ?[]const []const u8 = null,
+    // STAT-PRINT-001: per-dataset-column decimal count for unformatted numeric
+    // columns (index = column index); null entry = per-cell BEST12. (old path).
+    auto_dec: ?[]const ?u8 = null,
+    // STAT-PRINT-001: per-dataset-column field width of a column whose values
+    // are all below 0.01 (0 = no limit): a cell wider than it drops its
+    // leading zero, as SAS's w.d does (`.001200`, `-.002` beside `0.001`).
+    auto_w: ?[]const usize = null,
+    // STAT-PRINT-001: SAS name-split header pieces per dataset column (index =
+    // column index); null entry = the header is not auto-split.
+    hdr_pieces: ?[]?[]const []const u8 = null,
+    // STAT-PRINT-001: the Obs heading is stacked one letter per line.
+    obs_vertical: bool = false,
+
+    // BUG-leadingblanks: per dataset column, the leading blanks every
+    // nonblank character value of the listing shares; they are not printed.
+    lead_strip: ?[]const usize = null,
+
+    /// The rendered text of cell `v` in dataset column `cj`: the column's
+    /// format, else its column-wide decimal format, else BEST12.
+    fn cellFor(self: PrintOpts, a: std.mem.Allocator, v: sas.Value, cols: []const Column, cj: usize) ![]const u8 {
+        const fmt = self.fmtFor(cols[cj]);
+        if (v == .str) if (self.lead_strip) |ls| if (ls[cj] > 0) {
+            const t = try fmtCell(a, v, fmt);
+            return if (t.len >= ls[cj]) t[ls[cj]..] else "";
+        };
+        if (fmt == null) if (self.auto_dec) |ad| if (ad[cj]) |d| switch (v) {
+            // GAP-missingalign: in a column printed with decimals the missing
+            // value sits under the decimal point (SAS 9.4: x =
+            // 1.5, ., 2.25 lists as `1.50`, ` .  `, `2.25`).
+            .num => |x| if (std.math.isNan(x) and d > 0) {
+                const m = try fmtValue(a, v);
+                const t = try a.alloc(u8, m.len + d);
+                @memcpy(t[0..m.len], m);
+                @memset(t[m.len..], ' ');
+                return t;
+            } else if (!std.math.isNan(x)) {
+                const spec = try std.fmt.allocPrint(a, "32.{d}", .{d});
+                const t = std.mem.trimStart(u8, try sas.format.apply(a, v, spec), " ");
+                const lim = if (self.auto_w) |aw| aw[cj] else 0;
+                if (lim == 0 or t.len <= lim) return t;
+                const neg = t.len > 0 and t[0] == '-';
+                const body = t[@intFromBool(neg)..];
+                if (!std.mem.startsWith(u8, body, "0.")) return t;
+                return if (neg) try std.fmt.allocPrint(a, "-{s}", .{body[1..]}) else body[1..];
+            },
+            .str => {},
+        };
+        return fmtCell(a, v, fmt);
+    }
 
     /// The header text for column `c`: the per-print override, else the column's
     /// stored label, else the name — only when label mode is on (F-printlabel).
@@ -3075,17 +4459,28 @@ const PrintOpts = struct {
         return c.label orelse c.name;
     }
 
-    /// The render format for column `c`: the per-print FORMAT-statement override,
-    /// else the column's stored format (BUG-printfmtstmt).
+    fn formatMatches(name: []const u8, c: Column) bool {
+        return eqi(name, c.name) or eqi(name, "_all_") or
+            (c.type == .num and eqi(name, "_numeric_")) or
+            (c.type == .char and eqi(name, "_character_"));
+    }
+
+    /// A later FORMAT assignment overrides an earlier one for the same column.
     fn fmtFor(self: PrintOpts, c: Column) ?[]const u8 {
-        if (self.fmt_names) |names| for (names, self.fmt_specs.?) |n, f|
-            if (eqi(n, c.name)) return f;
+        var i = (self.fmt_names orelse return c.format).len;
+        while (i > 0) {
+            i -= 1;
+            if (formatMatches(self.fmt_names.?[i], c)) return self.fmt_specs.?[i];
+        }
         return c.format;
     }
 };
 
 const Just = enum { left, right };
-const gutter = 3; // blank columns between fields
+// Blank columns between fields. ponytail: a module-level var so the
+// STAT-PRINT-001 fit step can narrow it for one flat listing (printTable
+// restores it); single-threaded interpreter.
+var gutter: usize = 3;
 
 /// PROC PRINT: `proc print [data=NAME] [noobs]; [var a b;] [sum x;] run;`.
 /// ponytail: only these options/statements; anything else on the line is skipped.
@@ -3283,27 +4678,32 @@ fn printProc(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Libra
     // variable-list statement here (scanByList owns its wire form).
     const pcols = ds.?.columns.items;
     if (opts.vars) |vs| opts.vars = try expandVarList(a, pcols, vs, diags) orelse return;
+    if (opts.sums) |ss| for (ss) |n| if (n.len > 0 and n[0] == 3) {
+        // STAT-NAMERANGE-001: a SUM-statement range is not SAS-verified.
+        sas.diag.markGap();
+        return userErr(diags, "PROC PRINT SUM with a name range list is not supported by opensas.", .{});
+    };
     if (opts.sums) |ss| opts.sums = try expandVarList(a, pcols, ss, diags) orelse return;
     if (opts.id) |ids| opts.id = try expandVarList(a, pcols, ids, diags) orelse return;
     // NOTE-fmtnumoncharcoerce: the PROC-step FORMAT statement gets the same
     // compile-time type check as the DATA step's (exec.declareStmt) — a
     // numeric format on a char column (or a `$` on numeric) silently coerced
     // the cell to '.' at render (exit 0). Fail BEFORE any output is produced.
-    for (fnames.items, fspecs.items) |vn, fspec| {
-        const ci = ds.?.indexOf(vn) orelse continue; // unknown var: printTable's existing behavior stands
+    for (fnames.items, fspecs.items) |vn, fspec| for (pcols) |col| {
+        if (!PrintOpts.formatMatches(vn, col)) continue;
         if (fspec.len == 0) continue; // `format v;` disassociates — no type to conflict
-        const col_char = ds.?.columns.items[ci].type == .char;
+        const col_char = col.type == .char;
         if (col_char == sas.format.specIsChar(fspec)) continue;
         // DEC-abortrcvsD009: rc 1, matching the THREE sites already emitting this
         // byte-identical message at rc 1 (exec.zig:1515/1517 declareStmt,
         // proc.zig:2394). It is SAS's own ERROR text for a program whose FORMAT
         // statement contradicts the column's type — the user's SAS is wrong.
         if (col_char)
-            userErr(diags, "The numeric format {s} cannot be used with character variable {s}.", .{ fspec, vn })
+            userErr(diags, "The numeric format {s} cannot be used with character variable {s}.", .{ fspec, col.name })
         else
-            userErr(diags, "The character format {s} cannot be used with numeric variable {s}.", .{ fspec, vn });
+            userErr(diags, "The character format {s} cannot be used with numeric variable {s}.", .{ fspec, col.name });
         return;
-    }
+    };
     // Honour a `where <expr>;` statement or `data=NAME(where=…)` option (BUG-procwhere).
     // srcobs carries each surviving row's physical SOURCE obs number so the Obs
     // column doesn't renumber 1..n over the subset (BUG-printobsnum).
@@ -3311,10 +4711,15 @@ fn printProc(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Libra
     // printTable re-resolves the lines per BY group; otherwise PRINT stamps
     // them exactly where runProc would (atop the listing / below the table).
     const per_group = g != null and opts.by != null;
-    if (g != null and !per_group) try g.?.emitTitles(a, out);
     const pin = try sas.proc.procInputObs(a, ds.?, toks, diags);
+    // A data set with no observations prints nothing, not even titles or the
+    // column header (real SAS 9.4 M9: `NOTE: No observations in data set
+    // WORK.E.`, empty listing, with and without NOOBS). printTable still
+    // resolves the VAR/ID/SUM lists first so a misspelled name stays an ERROR.
+    const empty = pin.ds.rowCount() == 0;
+    if (g != null and !per_group and !empty) try g.?.emitTitles(a, out);
     try printTable(a, out, pin.ds, pin.srcobs, opts, diags, if (per_group) g.? else null);
-    if (g != null and !per_group) try g.?.emitFootnotes(a, out);
+    if (g != null and !per_group and !empty) try g.?.emitFootnotes(a, out);
 }
 
 /// Collect the `.name` tokens of a `var`/`sum`/`id` list, leaving `i` on its
@@ -3325,6 +4730,13 @@ fn collectNames(a: std.mem.Allocator, toks: []const Token, i: *usize, list: *std
     i.* += 1; // skip the keyword
     while (i.* < toks.len and toks[i.*].tag != .semicolon) : (i.* += 1) {
         if (toks[i.*].tag != .name) continue;
+        // STAT-NAMERANGE-001: `var a--b;` / `a-numeric-b` — a marker
+        // (`\x03first\x00last\x00kind`) expandVarList resolves in data set order.
+        if (sas.parser.nameRangeAt(toks, i.*)) |r| {
+            try list.append(a, try std.fmt.allocPrint(a, "\x03{s}\x00{s}\x00{s}", .{ toks[i.*].text, toks[i.* + r.len - 1].text, r.kind }));
+            i.* += r.len - 1;
+            continue;
+        }
         if (i.* + 1 < toks.len and toks[i.* + 1].tag == .colon) {
             try list.append(a, try std.fmt.allocPrint(a, "{s}:", .{toks[i.*].text}));
             i.* += 1; // consume the colon
@@ -3347,6 +4759,37 @@ fn collectNames(a: std.mem.Allocator, toks: []const Token, i: *usize, list: *std
 fn expandVarList(a: std.mem.Allocator, cols: []const Column, names: []const []const u8, diags: *sas.diag.Diagnostics) !?[]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (names) |n| {
+        if (n.len > 0 and n[0] == 3) {
+            // STAT-NAMERANGE-001 (SAS 9.4 PROC PRINT): data set order; an
+            // unknown end is `Variable Q not found.`, a reversed range
+            // `Starting variable after ending variable in data set.`
+            var parts = std.mem.splitScalar(u8, n[1..], 0);
+            const first = parts.next() orelse "";
+            const last = parts.next() orelse "";
+            const kind = parts.next() orelse "all";
+            const lo = for (cols, 0..) |c, k| {
+                if (eqi(c.name, first)) break k;
+            } else {
+                varNotFound(a, diags, first);
+                return null;
+            };
+            const hi = for (cols, 0..) |c, k| {
+                if (eqi(c.name, last)) break k;
+            } else {
+                varNotFound(a, diags, last);
+                return null;
+            };
+            if (hi < lo) {
+                userErr(diags, "Starting variable after ending variable in data set.", .{});
+                return null;
+            }
+            for (cols[lo .. hi + 1]) |c| {
+                const num = c.type == .num;
+                if (eqi(kind, "all") or (eqi(kind, "numeric") and num) or (eqi(kind, "character") and !num))
+                    try out.append(a, c.name);
+            }
+            continue;
+        }
         if (n.len > 0 and n[n.len - 1] == ':') {
             var matched = false;
             for (cols) |c| {
@@ -3445,17 +4888,45 @@ fn printTable(a: std.mem.Allocator, out: *std.ArrayList(u8), ds: *sas.dataset.Da
         if (!containsIdx(sel.items, j)) try sel.append(a, j);
     };
     const sidx = sel.items;
+    if (nrows == 0) {
+        const member = try std.ascii.allocUpperString(a, ds.name);
+        const lib: []const u8 = if (std.mem.indexOfScalar(u8, member, '.') == null) "WORK." else "";
+        try diags.report(.note, 0, "No observations in data set {s}{s}.", .{ lib, member });
+        return;
+    }
+    opts.auto_dec = try printAutoDecimals(a, ds, sidx, opts);
+    opts.auto_w = try printAutoWidths(a, ds, opts.auto_dec.?);
+    opts.lead_strip = try printLeadStrip(a, ds, sidx, opts, 0, nrows);
 
     // column widths = max(header, every rendered cell); plus the Obs width.
     var colw = try a.alloc(usize, sidx.len);
-    for (sidx, 0..) |cj, k| colw[k] = headerWidth(cols[cj], opts); // label width when label mode is on
+    for (sidx, 0..) |cj, k| colw[k] = if (autoSplitsHeader(cols[cj], opts)) 0 else headerWidth(cols[cj], opts); // label width when label mode is on
     var w_obs: usize = "Obs".len;
+    var w_obs_v: usize = 1; // widest Obs number alone
+    const vw = try a.alloc(usize, sidx.len); // widest value alone (STAT-PRINT-001 rule 3)
+    @memset(vw, 1);
     var r: usize = 0;
     while (r < nrows) : (r += 1) {
-        if (!opts.noobs) w_obs = @max(w_obs, (try std.fmt.allocPrint(a, "{d}", .{obsNum(srcobs, r)})).len);
+        if (!opts.noobs) w_obs_v = @max(w_obs_v, (try std.fmt.allocPrint(a, "{d}", .{obsNum(srcobs, r)})).len);
         const rv = ds.row(r);
-        for (sidx, 0..) |cj, k| colw[k] = @max(colw[k], (try fmtCell(a, rv[cj], opts.fmtFor(cols[cj]))).len);
+        for (sidx, 0..) |cj, k| vw[k] = @max(vw[k], (try opts.cellFor(a, rv[cj], cols, cj)).len);
     }
+    w_obs = @max(w_obs, w_obs_v);
+    for (colw, vw) |*cw, v| cw.* = @max(cw.*, v);
+
+    // STAT-PRINT-001: an unformatted numeric name wider than its values breaks
+    // at its lower-to-upper case changes (printHeader) instead of widening.
+    const hp = try a.alloc(?[]const []const u8, cols.len);
+    @memset(hp, null);
+    for (sidx, 0..) |cj, k| if (autoSplitsHeader(cols[cj], opts)) {
+        const name = cols[cj].name;
+        if (colw[k] >= name.len) { colw[k] = @max(colw[k], headerWidth(cols[cj], opts)); continue; }
+        var list: std.ArrayList([]const u8) = .empty;
+        try appendSasNamePieces(a, &list, name, 0, name.len, colw[k]);
+        for (list.items) |p| colw[k] = @max(colw[k], p.len);
+        hp[cj] = list.items;
+    };
+    opts.hdr_pieces = hp;
 
     // per-column totals for the `sum` list, widened to fit the rendered total.
     var totals = try a.alloc(?f64, sidx.len);
@@ -3477,7 +4948,8 @@ fn printTable(a: std.mem.Allocator, out: *std.ArrayList(u8), ds: *sas.dataset.Da
                 .str => {},
             };
             totals[k] = acc;
-            colw[k] = @max(colw[k], (try fmtCell(a, .{ .num = acc }, opts.fmtFor(cols[cj]))).len);
+            vw[k] = @max(vw[k], (try opts.cellFor(a, .{ .num = acc }, cols, cj)).len);
+            colw[k] = @max(colw[k], vw[k]);
             break;
         };
     };
@@ -3545,6 +5017,9 @@ fn printTable(a: std.mem.Allocator, out: *std.ArrayList(u8), ds: *sas.dataset.Da
             }
             try printByLine(a, out, ds, start, cols, bcols.items, opts);
             try printHeader(a, out, cols, sidx, colw, w_obs, opts);
+            // BUG-leadingblanks: the shared leading blanks are per BY group
+            // (column widths stay those of the whole table).
+            opts.lead_strip = try printLeadStrip(a, ds, sidx, opts, start, end);
             var rr = start;
             while (rr < end) : (rr += 1) try printDataRow(a, out, ds, rr, srcobs, cols, sidx, colw, w_obs, opts);
             if (opts.sums != null)
@@ -3559,26 +5034,500 @@ fn printTable(a: std.mem.Allocator, out: *std.ArrayList(u8), ds: *sas.dataset.Da
         return;
     }
 
-    try printHeader(a, out, cols, sidx, colw, w_obs, opts);
-    r = 0;
-    while (r < nrows) : (r += 1) try printDataRow(a, out, ds, r, srcobs, cols, sidx, colw, w_obs, opts);
-    // BUG-print0obssum: 0 obs → SAS prints no table/total ("No observations"
-    // NOTE). The bare header stays (tick155 decision); only the phantom
-    // `= 0` grand total is suppressed.
-    if (opts.sums != null and nrows > 0)
-        try printTotalsRow(a, out, totals, cols, sidx, colw, w_obs, opts);
+    // STAT-PRINT-001 rule 3 (SAS 9.4 probes, scratchpad stat/p5stack, and the
+    // SASHELP-001 BEI/BASEBALL references): a flat name-headed listing that
+    // fits LINESIZE with 1-blank gaps stays on one panel, the gap narrowed only
+    // as needed; otherwise, when stacking needs fewer panels, every
+    // heading (Obs included; even `All` over `0.00`, SASHELP-005 JUNKMAIL) is
+    // stacked one letter per line at the value width (SASHELP-005 LEUTRAIN:
+    // `x1`.. over 8-wide values stay horizontal), and only then does
+    // the listing split into panels. ponytail: BY, ID, LABEL and SPLIT=
+    // listings keep the old 3-blank panel layout (unprobed).
+    const saved_gutter = gutter;
+    defer gutter = saved_gutter;
+    const ls = sas.io.global_linesize;
+    if (opts.id == null and !opts.label and opts.split == null and ls > 0 and sidx.len > 0) {
+        var g: usize = 3;
+        while (g >= 1) : (g -= 1) {
+            var total: usize = if (opts.noobs) 0 else w_obs + g;
+            for (colw) |cw| total += cw;
+            total += (sidx.len - 1) * g;
+            if (total <= ls) break;
+        }
+        gutter = @max(g, 1); // panels too are packed with 1-blank gaps (LEUTRAIN)
+        // Stack only when it saves panels: the REG OUTEST listing of
+        // STAT-COMMON-004 (BEST32. columns, 2 panels either way) stays horizontal.
+        const gains = g == 0 and printPanelCount(vw, ls, if (opts.noobs) 0 else w_obs_v + 1) <
+            printPanelCount(colw, ls, if (opts.noobs) 0 else w_obs + 1);
+        if (gains) {
+            for (sidx, 0..) |cj, k| {
+                const name = cols[cj].name;
+                const letters = try a.alloc([]const u8, name.len);
+                for (letters, 0..) |*l, i| l.* = name[i .. i + 1];
+                hp[cj] = letters;
+                colw[k] = vw[k];
+            }
+            if (!opts.noobs) {
+                opts.obs_vertical = true;
+                w_obs = w_obs_v;
+            }
+        }
+    }
+
+    // LISTING divides wide flat reports into contiguous column panels. Keep
+    // explicit ID layout on its existing path until repeated-ID panels exist.
+    const ends = if (opts.id == null)
+        try printPanelEnds(a, colw, sas.io.global_linesize, if (opts.noobs) 0 else w_obs + gutter)
+    else
+        try a.dupe(usize, &.{sidx.len});
+    var first_column: usize = 0;
+    for (ends, 0..) |end_column, panel| {
+        if (panel > 0) try out.append(a, '\n');
+        const columns = sidx[first_column..end_column];
+        const widths = colw[first_column..end_column];
+        try printHeader(a, out, cols, columns, widths, w_obs, opts);
+        r = 0;
+        while (r < nrows) : (r += 1) try printDataRow(a, out, ds, r, srcobs, cols, columns, widths, w_obs, opts);
+        if (opts.sums != null and nrows > 0)
+            try printTotalsRow(a, out, totals[first_column..end_column], cols, columns, widths, w_obs, opts);
+        first_column = end_column;
+    }
+}
+
+/// STAT-PRINT-001: SAS PROC PRINT gives an unformatted numeric column ONE
+/// fixed-decimal format so the decimals line up (`69.0`, `375.50`, `0.00000`).
+/// Derived from SAS 9.4 listings (STAT-SCORE-001/-DISTANCE-001/-PRINQUAL-001
+/// oracles) and SAS runs on invented data: per value take its BEST12. text;
+/// I = widest integer part (sign excluded), D = most decimals; then
+/// d = min(D, cap) with cap = max(6 - I, 2) (`123456789012.00` beside
+/// `0.000123`); when the largest |value| M is below 0.1 the cap is 6, below
+/// 0.01 it is 9 (`0.012346` for 0.012345678, `.009261697`, `.000123457`).
+/// A nonzero |value| below both 10^-cap and 1E-6 (`5E-7` beside 0.5, `1E-9`,
+/// `1.5E-8`) adds nothing to D and prints in the column format (`0.0`,
+/// `-0.00`), while `-1E-7` beside 0.001 (cap 9) does count (`-.0000001`).
+/// ponytail: the caps and the 1E-6 bound (SAS's BEST12. E-notation switch)
+/// are fitted to batched SAS 9.4 probes on invented data; ignoring is only
+/// observed in columns of cap 5/6 (a cap-9 column keeps BEST12., see below).
+/// A column holding a large E-notation value (`1.2346E14`, `2.5E12`) or only ignored values
+/// keeps the old per-cell BEST12. path: SAS's overflow width is not modelled.
+fn printAutoDecimals(a: std.mem.Allocator, ds: *sas.dataset.Dataset, sidx: []const usize, opts: PrintOpts) ![]const ?u8 {
+    const cols = ds.columns.items;
+    const out = try a.alloc(?u8, cols.len);
+    @memset(out, null);
+    col: for (sidx) |cj| {
+        if (cols[cj].type != .num or opts.fmtFor(cols[cj]) != null or out[cj] != null) continue;
+        var int_w: usize = 1;
+        var max_abs: f64 = 0;
+        for (0..ds.rowCount()) |r| switch (ds.row(r)[cj]) {
+            .num => |x| if (!std.math.isNan(x)) {
+                max_abs = @max(max_abs, @abs(x));
+                if (@abs(x) < 1) continue;
+                const t = std.mem.trimStart(u8, try sas.format.bestNum(a, x), "-");
+                if (std.mem.indexOfAny(u8, t, "Ee") != null) continue :col;
+                const dot = std.mem.indexOfScalar(u8, t, '.') orelse t.len;
+                int_w = @max(int_w, @max(dot, 1));
+            },
+            .str => {},
+        };
+        const cap: usize = if (max_abs > 0 and max_abs < 0.01) 9 else if (max_abs > 0 and max_abs < 0.1) 6 else @max(6 -| int_w, 2);
+        var dec: usize = 0;
+        var counted = false;
+        for (0..ds.rowCount()) |r| switch (ds.row(r)[cj]) {
+            .num => |x| if (!std.math.isNan(x)) {
+                if (printIgnoredValue(x, cap)) {
+                    // ponytail: SAS 9.4 prints `1.0001E-12` (BEST10.) beside
+                    // 1E-7 at 9 decimals; that cell rule is not modelled, so
+                    // a column below 0.01 with such a value keeps BEST12.
+                    if (cap == 9) continue :col;
+                    continue;
+                }
+                counted = true;
+                const t = std.mem.trimStart(u8, try sas.format.bestNum(a, x), "-");
+                if (std.mem.indexOfAny(u8, t, "Ee")) |e| {
+                    // a small value in E notation (`1.2345678E-4`): its fixed
+                    // decimals are the mantissa's plus the exponent's
+                    const ex = std.fmt.parseInt(i32, t[e + 1 ..], 10) catch continue :col;
+                    if (ex >= 0) continue :col;
+                    const m = t[0..e];
+                    const md = if (std.mem.indexOfScalar(u8, m, '.')) |p| m.len - p - 1 else 0;
+                    dec = @max(dec, md + @as(usize, @intCast(-ex)));
+                    continue;
+                }
+                const dot = std.mem.indexOfScalar(u8, t, '.') orelse t.len;
+                if (dot < t.len) dec = @max(dec, t.len - dot - 1);
+            },
+            .str => {},
+        };
+        if (!counted) continue;
+        out[cj] = @intCast(@min(dec, cap));
+    }
+    return out;
+}
+
+/// STAT-PRINT-001: a nonzero |x| below both 10^-cap and 1E-6 takes no part in
+/// the column's decimal count (see printAutoDecimals).
+fn printIgnoredValue(x: f64, cap: usize) bool {
+    return x != 0 and @abs(x) < 1e-6 and @abs(x) < std.math.pow(f64, 10, -@as(f64, @floatFromInt(cap)));
+}
+
+/// STAT-PRINT-001: SAS 9.4 prints the leading zero of a column whose largest
+/// counted |value| M is below 0.1 only when M >= 0.01 (`0.010`/`0.002` but
+/// `.0099`/`.0010`); the field is sign + [0] + 1 + d wide and a cell that does
+/// not fit loses its leading zero (`-.002` above `0.001`). Fitted to batched
+/// SAS 9.4 probes on invented data; 0 = no limit (the cell prints whole).
+/// BUG-leadingblanks: PROC PRINT does not print the leading blanks that ALL
+/// nonblank values of a character column share. SAS 9.4: a $10
+/// column holding '       2' and '      10' lists as ` 2` and `10` under a
+/// left-aligned heading, and a single '       2' as `2`; a column holding
+/// '   lead' and 'x' keeps the three blanks (nothing is shared). A blank
+/// value shares nothing, the count is taken per BY group, and a column
+/// printed with a $CHARw. format keeps every blank. opensas printed every
+/// leading blank.
+/// ponytail: other explicit character formats ($w., $UPCASE, user formats)
+/// are treated like the default; only $CHAR was run against SAS.
+fn printLeadStrip(a: std.mem.Allocator, ds: *sas.dataset.Dataset, sidx: []const usize, opts: PrintOpts, start: usize, end: usize) ![]const usize {
+    const cols = ds.columns.items;
+    const out = try a.alloc(usize, cols.len);
+    @memset(out, 0);
+    for (sidx) |cj| {
+        if (cols[cj].type != .char) continue;
+        if (opts.fmtFor(cols[cj])) |f| if (std.ascii.startsWithIgnoreCase(f, "$char")) continue;
+        var shared: ?usize = null;
+        var r: usize = start;
+        while (r < end) : (r += 1) {
+            const v = ds.row(r)[cj];
+            if (v != .str) continue;
+            const t = try fmtCell(a, v, opts.fmtFor(cols[cj]));
+            const lead = t.len - std.mem.trimStart(u8, t, " ").len;
+            if (lead == t.len) continue; // a blank value shares nothing
+            shared = @min(shared orelse lead, lead);
+            if (shared.? == 0) break;
+        }
+        out[cj] = shared orelse 0;
+    }
+    return out;
+}
+
+fn printAutoWidths(a: std.mem.Allocator, ds: *sas.dataset.Dataset, auto_dec: []const ?u8) ![]const usize {
+    const out = try a.alloc(usize, auto_dec.len);
+    @memset(out, 0);
+    for (auto_dec, 0..) |ad, cj| if (ad) |d| {
+        var max_abs: f64 = 0;
+        var neg = false;
+        for (0..ds.rowCount()) |r| switch (ds.row(r)[cj]) {
+            .num => |x| if (!std.math.isNan(x)) {
+                max_abs = @max(max_abs, @abs(x));
+                neg = neg or x < 0;
+            },
+            .str => {},
+        };
+        if (max_abs > 0 and max_abs < 0.01) out[cj] = @as(usize, @intFromBool(neg)) + 1 + d;
+    };
+    return out;
+}
+
+test "STAT-PRINT-001 column-wide decimals follow the SAS listing rule" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = sas.dataset.Dataset.init(a, "t");
+    // invented values; expected decimals from a SAS 9.4 run (dev4 probe)
+    const cases = [_]struct { v: [2]f64, d: u8 }{
+        .{ .v = .{ 0.3333333333, 2 }, .d = 5 },
+        .{ .v = .{ 123.456789, 1 }, .d = 3 },
+        .{ .v = .{ 12345.6789, 0.5 }, .d = 2 },
+        .{ .v = .{ 10000000000.5, 1 }, .d = 0 },
+        .{ .v = .{ 1234567.891, 1 }, .d = 2 },
+        .{ .v = .{ -0.123456789, 1 }, .d = 5 },
+        .{ .v = .{ 1, 2.5 }, .d = 1 },
+        .{ .v = .{ 42, 0.000123 }, .d = 4 },
+        .{ .v = .{ -11.125, 2.25 }, .d = 3 },
+        .{ .v = .{ 123456789012, 0.000123 }, .d = 2 },
+    };
+    for (cases, 0..) |c, k| {
+        _ = c;
+        _ = try ds.addColumn(try std.fmt.allocPrint(a, "c{d}", .{k}), .num);
+    }
+    for (0..2) |r| {
+        const row = try a.alloc(sas.Value, cases.len);
+        for (cases, 0..) |c, k| row[k] = .{ .num = c.v[r] };
+        try ds.appendRow(row);
+    }
+    var sidx: [cases.len]usize = undefined;
+    for (&sidx, 0..) |*x, k| x.* = k;
+    const got = try printAutoDecimals(a, &ds, &sidx, .{});
+    for (cases, 0..) |c, k| try std.testing.expectEqual(@as(?u8, c.d), got[k]);
+    const opts: PrintOpts = .{ .auto_dec = got };
+    try std.testing.expectEqualStrings("10000000001", try opts.cellFor(a, .{ .num = 10000000000.5 }, ds.columns.items, 3));
+    try std.testing.expectEqualStrings("0.33333", try opts.cellFor(a, .{ .num = 0.3333333333 }, ds.columns.items, 0));
+    try std.testing.expectEqualStrings("2.00000", try opts.cellFor(a, .{ .num = 2 }, ds.columns.items, 0));
+    try std.testing.expectEqualStrings("123456789012.00", try opts.cellFor(a, .{ .num = 123456789012 }, ds.columns.items, 9));
+    // fallback columns: all values below 0.1, or an E-notation value
+    var lo = sas.dataset.Dataset.init(a, "lo");
+    _ = try lo.addColumn("p", .num);
+    _ = try lo.addColumn("q", .num);
+    try lo.appendRow(&.{ .{ .num = 0.009261697 }, .{ .num = 1.0001e-12 } });
+    try lo.appendRow(&.{ .{ .num = 0.0001 }, .{ .num = 1 } });
+    const fb = try printAutoDecimals(a, &lo, &.{ 0, 1 }, .{});
+    // SAS 9.4 probes: a column below 0.01 caps at 9 decimals (`.009261697`);
+    // 1.0001E-12 beside 1 is ignored and prints in the column's 0 decimals.
+    try std.testing.expectEqual(@as(?u8, 9), fb[0]);
+    try std.testing.expectEqual(@as(?u8, 0), fb[1]);
+    const lopts: PrintOpts = .{ .auto_dec = fb, .auto_w = try printAutoWidths(a, &lo, fb) };
+    try std.testing.expectEqualStrings(".009261697", try lopts.cellFor(a, .{ .num = 0.009261697 }, lo.columns.items, 0));
+    try std.testing.expectEqualStrings(".000100000", try lopts.cellFor(a, .{ .num = 0.0001 }, lo.columns.items, 0));
+    try std.testing.expectEqualStrings("0", try lopts.cellFor(a, .{ .num = 1.0001e-12 }, lo.columns.items, 1));
+}
+
+test "STAT-PRINT-001 small-value columns follow the SAS 9.4 probes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = sas.dataset.Dataset.init(a, "t");
+    // invented values; each expected text printed by SAS 9.4 PROC PRINT
+    const cases = [_]struct { v: [2]f64, t: [2][]const u8 }{
+        .{ .v = .{ -0.002, 0.001 }, .t = .{ "-.002", "0.001" } },
+        .{ .v = .{ 0.01, 0.002 }, .t = .{ "0.010", "0.002" } },
+        .{ .v = .{ 0.0099, 0.001 }, .t = .{ ".0099", ".0010" } },
+        .{ .v = .{ 0.012345678, 0.05 }, .t = .{ "0.012346", "0.050000" } },
+        .{ .v = .{ 0.000001234, 0.00005 }, .t = .{ ".000001234", ".000050000" } },
+        .{ .v = .{ -1e-7, 0.001 }, .t = .{ "-.0000001", "0.0010000" } },
+        .{ .v = .{ 5e-7, 0.5 }, .t = .{ "0.0", "0.5" } },
+        .{ .v = .{ 0.05, -3e-8 }, .t = .{ "0.05", "-0.00" } },
+        .{ .v = .{ 1.5e-8, 0.01 }, .t = .{ "0.00", "0.01" } },
+        .{ .v = .{ 0.00012345678, 0.0001 }, .t = .{ ".000123457", ".000100000" } },
+        .{ .v = .{ 0.5, 0.3333333 }, .t = .{ "0.50000", "0.33333" } },
+    };
+    for (cases, 0..) |_, k| _ = try ds.addColumn(try std.fmt.allocPrint(a, "c{d}", .{k}), .num);
+    for (0..2) |r| {
+        const row = try a.alloc(sas.Value, cases.len);
+        for (cases, 0..) |c, k| row[k] = .{ .num = c.v[r] };
+        try ds.appendRow(row);
+    }
+    var sidx: [cases.len]usize = undefined;
+    for (&sidx, 0..) |*x, k| x.* = k;
+    const dec = try printAutoDecimals(a, &ds, &sidx, .{});
+    const opts: PrintOpts = .{ .auto_dec = dec, .auto_w = try printAutoWidths(a, &ds, dec) };
+    for (cases, 0..) |c, k| for (0..2) |r|
+        try std.testing.expectEqualStrings(c.t[r], try opts.cellFor(a, .{ .num = c.v[r] }, ds.columns.items, k));
+}
+
+/// Balance contiguous panels at the minimum number needed for LINESIZE.
+/// No cell is removed or reformatted; a single oversized column stays intact.
+/// SAS Procedures Guide, PRINT, printed pp.1798–1800; COMMON004 exercises
+/// mixed character identifiers and explicitly wide numeric formats.
+fn printPanelEnds(a: std.mem.Allocator, widths: []const usize, line_size: usize, leading: usize) ![]usize {
+    if (line_size == 0 or widths.len == 0) return a.dupe(usize, &.{widths.len});
+    var lower: usize = leading;
+    for (widths) |width| lower = @max(lower, leading + width);
+    var upper = @max(line_size, lower);
+    const wanted = printPanelCount(widths, line_size, leading);
+    if (wanted == 1) return a.dupe(usize, &.{widths.len});
+    // Minimize the widest panel while preserving column order and panel count.
+    // This avoids a nearly full first panel followed by a very sparse last one.
+    if (lower <= line_size) while (lower < upper) {
+        const middle = lower + (upper - lower) / 2;
+        if (printPanelCount(widths, middle, leading) <= wanted) upper = middle else lower = middle + 1;
+    };
+    const limit = if (lower > line_size) line_size else lower;
+    var ends: std.ArrayList(usize) = .empty;
+    var used: usize = 0;
+    for (widths, 0..) |width, j| {
+        const additional = width + (if (used == 0) @as(usize, 0) else gutter);
+        if (used > 0 and leading + used + additional > limit) {
+            try ends.append(a, j);
+            used = width;
+        } else used += additional;
+    }
+    try ends.append(a, widths.len);
+    return ends.items;
+}
+
+fn printPanelCount(widths: []const usize, limit: usize, leading: usize) usize {
+    var count: usize = 1;
+    var used: usize = 0;
+    for (widths) |width| {
+        const additional = width + (if (used == 0) @as(usize, 0) else gutter);
+        if (used > 0 and leading + used + additional > limit) {
+            count += 1;
+            used = width;
+        } else used += additional;
+    }
+    return count;
 }
 
 const Column = sas.dataset.Column;
 
-/// A header's width contribution: its full text, or the widest piece under SPLIT=.
+// SAS automatically breaks mixed-case variable names at capitals when a
+// formatted column is narrower than its name (SUGI24 p312-24, mixed-case
+// names; STAT-TTEST-004 supplies a current SAS 9.4 oracle). Labels and explicit
+// SPLIT= retain their own rules. Never split a numeric cell or an unbroken word.
+fn capitalHeaderBreak(text: []const u8, i: usize) bool {
+    return i > 0 and i < text.len and std.ascii.isLower(text[i - 1]) and std.ascii.isUpper(text[i]);
+}
+fn capitalHeaderWordWidth(text: []const u8) usize {
+    var start: usize = 0;
+    var width: usize = 0;
+    for (1..text.len + 1) |i| if (i == text.len or capitalHeaderBreak(text, i)) {
+        width = @max(width, i - start);
+        start = i;
+    };
+    return width;
+}
+fn capitalHeaderRows(text: []const u8, width: usize) usize {
+    var rows: usize = 1;
+    var start: usize = 0;
+    var used: usize = 0;
+    for (1..text.len + 1) |i| if (i == text.len or capitalHeaderBreak(text, i)) {
+        const word = i - start;
+        if (used > 0 and used + word > width) { rows += 1; used = word; } else used += word;
+        start = i;
+    };
+    return rows;
+}
+fn appendCapitalHeader(a: std.mem.Allocator, pieces: *std.ArrayList([]const u8), text: []const u8, width: usize) !void {
+    if (text.len <= width or text.len == 0) { try pieces.append(a, text); return; }
+    // Balance the minimum number of header lines without inserting/deleting
+    // name characters. This keeps a short prefix above a compound suffix.
+    const wanted = capitalHeaderRows(text, width);
+    var lo = capitalHeaderWordWidth(text);
+    var hi = @max(width, lo);
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (capitalHeaderRows(text, mid) <= wanted) hi = mid else lo = mid + 1;
+    }
+    var start: usize = 0;
+    var previous: usize = 0;
+    for (1..text.len + 1) |i| if (i == text.len or capitalHeaderBreak(text, i)) {
+        if (i - start > lo and previous > start) { try pieces.append(a, text[start..previous]); start = previous; }
+        previous = i;
+    };
+    try pieces.append(a, text[start..]);
+}
+
+/// STAT-PRINT-001: SAS 9.4 PROC PRINT splits an unformatted column's NAME
+/// (numeric or character) when its values are narrower than the name. The
+/// rule below reproduces 47 of 47 names probed in real SAS 9.4 runs on invented
+/// data plus the SASHELP/SCORE/DISTANCE references: `CigsPerDay` → `Cigs`/
+/// `PerDay`, `MomEdLevel` → `Mom`/`Ed`/`Level`, `AaaBbbCccDdd` → `Aaa`/`Bbb`/
+/// `CccDdd`, `x_SumWgt` → `x_`/`Sum`/`Wgt`, `Big_Value_Name` → `Big_Value_`/
+/// `Name`, `_oracle_by` → `_oracle_`/`by`; `AbCd`, `abc_def`, `ab_cdefgh`,
+/// `AGE_WGT`, `HTTPServer` stay whole.
+fn autoSplitsHeader(c: Column, opts: PrintOpts) bool {
+    if (opts.label or opts.split != null or opts.fmtFor(c) != null) return false;
+    return c.name.len > 4 and sasNameBreak(c.name, 0, c.name.len) != null;
+}
+
+fn hasCaseBreak(t: []const u8) bool {
+    for (1..t.len) |i| if (std.ascii.isLower(t[i - 1]) and std.ascii.isUpper(t[i])) return true;
+    return false;
+}
+
+/// Break inside `t[lo..hi]` nearest its middle. Names with a lower-to-upper
+/// case change break there (ties: leftmost) and after an underscore whose left
+/// piece is 1-2 characters (`x_SumWgt`). Names without one break only after an
+/// underscore, only when 9+ characters long, with a left piece of 4+ that is
+/// not only underscores (ties: rightmost; `mean_of_means` → `mean_of_`/`means`,
+/// `max_of_max` → `max_`/`of_max`; `mean_sq`, `n_rows`, `ab_cdefgh` stay whole).
+/// ponytail: the length thresholds are fitted to SAS 9.4 probes, not documented.
+fn sasNameBreak(t: []const u8, lo: usize, hi: usize) ?usize {
+    const cased = hasCaseBreak(t);
+    if (!cased and (lo != 0 or hi != t.len or t.len < 9)) return null; // underscore names split once
+    var best: ?usize = null;
+    var best_d: usize = 0;
+    var i = lo + 1;
+    while (i < hi) : (i += 1) {
+        const left = i - lo;
+        const us = t[i - 1] == '_' and t[i] != '_' and std.mem.trim(u8, t[lo..i], "_").len > 0;
+        const ok = if (cased)
+            (std.ascii.isLower(t[i - 1]) and std.ascii.isUpper(t[i])) or (us and left <= 2)
+        else
+            us and left >= 4;
+        if (!ok) continue;
+        const d = if (2 * i > lo + hi) 2 * i - (lo + hi) else (lo + hi) - 2 * i;
+        if (best == null or d < best_d or (!cased and d == best_d)) {
+            best = i;
+            best_d = d;
+        }
+    }
+    return best;
+}
+
+/// Split `t[lo..hi]` at its middle break; the lower part is split again when
+/// longer than 8, the upper part when at least as long as both the line below
+/// it and the values (`vw`, widest rendered cell: `LogVoteRate` over 8-wide
+/// values stays `LogVote`/`Rate`, `MomWtGain` over `12345` is `Mom`/`Wt`/`Gain`).
+/// ponytail: whether `vw` also guards the lower part is unprobed.
+fn appendSasNamePieces(a: std.mem.Allocator, out: *std.ArrayList([]const u8), t: []const u8, lo: usize, hi: usize, vw: usize) !void {
+    const k = sasNameBreak(t, lo, hi) orelse return out.append(a, t[lo..hi]);
+    var lower: std.ArrayList([]const u8) = .empty;
+    if (hi - k > 8) try appendSasNamePieces(a, &lower, t, k, hi, vw) else try lower.append(a, t[k..hi]);
+    if (k - lo >= @max(lower.items[0].len, vw)) try appendSasNamePieces(a, out, t, lo, k, vw) else try out.append(a, t[lo..k]);
+    try out.appendSlice(a, lower.items);
+}
+
+test "STAT-PRINT-001 name splits follow the SAS 9.4 probes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "CigsPerDay", "Cigs/PerDay" },           .{ "MomEdLevel", "Mom/Ed/Level" },        .{ "MomWtGain", "Mom/Wt/Gain" },
+        .{ "AbcDefGhi", "Abc/DefGhi" },             .{ "AbcdEfGhij", "Abcd/EfGhij" },         .{ "PerDay", "Per/Day" },
+        .{ "AaaBbbCccDdd", "Aaa/Bbb/CccDdd" },      .{ "AaBbCcDdEe", "AaBb/CcDdEe" },         .{ "AaaaBbbbCccc", "Aaaa/BbbbCccc" },
+        .{ "AaaaaBbCc", "Aaaaa/BbCc" },             .{ "AaBbCcccc", "AaBb/Ccccc" },           .{ "AbCdeFghIjk", "AbCde/FghIjk" },
+        .{ "RootMeanSquareTime", "Root/Mean/Square/Time" }, .{ "MeanSquareTime", "Mean/Square/Time" }, .{ "dNearestStation", "d/Nearest/Station" },
+        .{ "LongMixedName", "Long/Mixed/Name" },    .{ "AbcdefghijklMn", "Abcdefghijkl/Mn" }, .{ "x_SumWgt", "x_/Sum/Wgt" },
+        .{ "Big_Value_Name", "Big_Value_/Name" },   .{ "_oracle_by", "_oracle_/by" },         .{ "aa_bbb_cccc", "aa_bbb_/cccc" },
+        .{ "abcd_efghij", "abcd_/efghij" },         .{ "abcdefgh_ij", "abcdefgh_/ij" },       .{ "First_Name", "First_/Name" },
+        .{ "CharLongName", "Char/LongName" },       .{ "LastNameX", "Last/NameX" },           .{ "abc_def", "abc_def" },
+        .{ "ab_cdefgh", "ab_cdefgh" },              .{ "AGE_WGT", "AGE_WGT" },                .{ "HTTPServer", "HTTPServer" },
+        .{ "mean_of_means", "mean_of_/means" },     .{ "max_of_max", "max_/of_max" },         .{ "mean_sq", "mean_sq" },
+        .{ "n_rows", "n_rows" },                    .{ "x_Mean", "x_Mean" },                  .{ "oracle_by", "oracle_/by" },
+    };
+    for (cases) |cs| {
+        var list: std.ArrayList([]const u8) = .empty;
+        try appendSasNamePieces(a, &list, cs[0], 0, cs[0].len, 1);
+        const got = try std.mem.join(a, "/", list.items);
+        try std.testing.expectEqualStrings(cs[1], got);
+    }
+    // value width guards the upper part (SASHELP.VOTE1980 and a SAS probe)
+    const vcases = [_]struct { n: []const u8, vw: usize, want: []const u8 }{
+        .{ .n = "LogVoteRate", .vw = 8, .want = "LogVote/Rate" },
+        .{ .n = "MomWtGain", .vw = 5, .want = "Mom/Wt/Gain" },
+        .{ .n = "AaaBbbCccDdd", .vw = 3, .want = "Aaa/Bbb/CccDdd" },
+        .{ .n = "dNearestStation", .vw = 7, .want = "d/Nearest/Station" },
+    };
+    for (vcases) |cs| {
+        var list: std.ArrayList([]const u8) = .empty;
+        try appendSasNamePieces(a, &list, cs.n, 0, cs.n.len, cs.vw);
+        try std.testing.expectEqualStrings(cs.want, try std.mem.join(a, "/", list.items));
+    }
+}
+
+test "STAT-PRINT-001 which names split at all" {
+    const yes = [_][]const u8{ "RunTime", "RestPulse", "SalesQ1Total", "Big_Value_Name", "_oracle_by" };
+    const no = [_][]const u8{ "aB", "AbCd", "a_bc", "HTTPServer", "ABC_DEF", "AGE_WGT", "abc_def", "Oxygen", "TOTAL", "n_val", "mx_v", "x_Max" };
+    for (yes) |n| try std.testing.expect(autoSplitsHeader(.{ .name = n, .type = .num }, .{}));
+    for (no) |n| try std.testing.expect(!autoSplitsHeader(.{ .name = n, .type = .num }, .{}));
+    try std.testing.expect(autoSplitsHeader(.{ .name = "FirstName", .type = .char }, .{}));
+    try std.testing.expect(!autoSplitsHeader(.{ .name = "RunTime", .type = .num }, .{ .label = true }));
+}
+
+/// Header contribution excludes only automatic capital breaks that fit the
+/// actual format width. Cell and total widths may still widen the column.
 fn headerWidth(c: Column, opts: PrintOpts) usize {
     const h = opts.header(c);
-    const sc = opts.split orelse return h.len;
-    var w: usize = 0;
-    var it = std.mem.splitScalar(u8, h, sc);
-    while (it.next()) |p| w = @max(w, p.len);
-    return w;
+    if (opts.split) |sc| {
+        var w: usize = 0;
+        var it = std.mem.splitScalar(u8, h, sc);
+        while (it.next()) |part| w = @max(w, part.len);
+        return w;
+    }
+    if (!opts.label) if (opts.fmtFor(c)) |fmt| {
+        const width = sas.format.parseSpec(fmt).w;
+        if (width > 0 and h.len > width) return @max(width, capitalHeaderWordWidth(h));
+    };
+    return h.len;
 }
 
 /// The column-name header block, then a blank line under it. Under SPLIT= the
@@ -3593,14 +5542,22 @@ fn printHeader(a: std.mem.Allocator, out: *std.ArrayList(u8), cols: []const Colu
         if (opts.split) |sc| {
             var it = std.mem.splitScalar(u8, opts.header(cols[cj]), sc);
             while (it.next()) |p| try list.append(a, p);
+        } else if (if (opts.hdr_pieces) |hp| hp[cj] != null else false) {
+            try list.appendSlice(a, opts.hdr_pieces.?[cj].?);
+        } else if (!opts.label) {
+            try appendCapitalHeader(a, &list, opts.header(cols[cj]), colw[k]);
         } else try list.append(a, opts.header(cols[cj]));
         pieces[k] = list.items;
         rows = @max(rows, list.items.len);
     }
+    if (opts.obs_vertical) rows = @max(rows, 3);
     var r: usize = 0;
     while (r < rows) : (r += 1) {
         var line: std.ArrayList(u8) = .empty;
-        if (!opts.noobs) try cell(a, &line, if (r == rows - 1) "Obs" else "", w_obs, .right, true);
+        const obs_txt: []const u8 = if (opts.obs_vertical)
+            (if (r >= rows - 3) "Obs"[r - (rows - 3) ..][0..1] else "")
+        else if (r == rows - 1) "Obs" else "";
+        if (!opts.noobs) try cell(a, &line, obs_txt, w_obs, .right, true);
         for (sidx, 0..) |cj, k| {
             const j: Just = if (cols[cj].type == .char) .left else .right;
             const pk = pieces[k];
@@ -3626,7 +5583,7 @@ fn printDataRow(a: std.mem.Allocator, out: *std.ArrayList(u8), ds: *sas.dataset.
     if (!opts.noobs) try cell(a, &line, try std.fmt.allocPrint(a, "{d}", .{obsNum(srcobs, r)}), w_obs, .right, true);
     for (sidx, 0..) |cj, k| {
         const j: Just = if (cols[cj].type == .char) .left else .right;
-        try cell(a, &line, try fmtCell(a, rv[cj], opts.fmtFor(cols[cj])), colw[k], j, opts.noobs and k == 0);
+        try cell(a, &line, try opts.cellFor(a, rv[cj], cols, cj), colw[k], j, opts.noobs and k == 0);
     }
     try flushLine(a, out, &line);
 }
@@ -3645,7 +5602,7 @@ fn printTotalsRow(a: std.mem.Allocator, out: *std.ArrayList(u8), totals: []const
     for (sidx, 0..) |cj, k| {
         if (!(opts.noobs and k == 0)) try pad(a, &line, gutter);
         if (totals[k]) |tot|
-            try cellText(a, &line, try fmtCell(a, .{ .num = tot }, opts.fmtFor(cols[cj])), colw[k], .right)
+            try cellText(a, &line, try opts.cellFor(a, .{ .num = tot }, cols, cj), colw[k], .right)
         else
             try pad(a, &line, colw[k]);
     }
@@ -3831,6 +5788,14 @@ fn procHasKw(toks: []const Token, kw: []const u8) bool {
     for (toks[2..]) |tk| {
         if (tk.tag == .semicolon) break;
         if (tk.tag == .name and eqi(tk.text, kw)) return true;
+    }
+    return false;
+}
+
+/// Whether a step contains a statement led by `kw` (the word after a `;`).
+fn procHasStmt(toks: []const Token, kw: []const u8) bool {
+    for (toks[0 .. toks.len -| 1], 0..) |tk, k| {
+        if (tk.tag == .semicolon and toks[k + 1].tag == .name and eqi(toks[k + 1].text, kw)) return true;
     }
     return false;
 }
@@ -4115,7 +6080,7 @@ test "BUG-mprintfragnestedmend: nested macro flushes its MPRINT fragment before 
 // BUG-mprintfragownerwrong — MPRINT attributes each line to the macro that
 // GENERATED the text, not to whichever macro happens to be returning when the
 // pending fragment is flushed. Every expectation below is a byte-for-byte copy of
-// a real SAS 9.4 log (`sasrun <probe> -l -`); the probe name is on each test.
+// a real SAS 9.4 log; the probe name is on each test.
 // These pin the OWNER only; see `mprintBoundary` in macro.zig for the break-column
 // divergence that stays accepted.
 
@@ -4282,7 +6247,7 @@ test "BUG-badaritywrongtype: wrong arity aborts the DATA step; a %sysfunc bad ca
     const a = arena.allocator();
 
     // DATA step: the reproducer shape — `x=abs(1,2)` then two PUTs. Real SAS
-    // rejects the call at COMPILE time (oracle 2026-10-31: "ERROR 72-185: The
+    // rejects the call at COMPILE time (oracle: "ERROR 72-185: The
     // ABS function call has too many arguments.", step never runs). opensas
     // checks at runtime dispatch, so the settled shape is the BUG-arrayoorerror
     // one: ERROR on the FIRST bad call, step output withheld (the aborting
@@ -4297,7 +6262,7 @@ test "BUG-badaritywrongtype: wrong arity aborts the DATA step; a %sysfunc bad ca
     try std.testing.expect(std.mem.indexOf(u8, out.items, "skipped") == null); // BUG-errhalt: post-error step skipped
 
     // %SYSFUNC boundary: the SAME abort must not poison later steps — oracle
-    // (sasrun 2026-10-31): `%put x=%sysfunc(abs(1,2));` then a DATA step → the
+    // (SAS 9.4 reference): `%put x=%sysfunc(abs(1,2));` then a DATA step → the
     // step RAN ("stepran y=1"), rc 2. The hard step error dispatch recorded is
     // downgraded to recoverable at the boundary, so the syntax-check gate stays
     // open. The %PUT line itself is suppressed by NOTE-puttevalpartial (its own
@@ -4458,7 +6423,7 @@ test "GAP-gapsexitingone §5d: main.zig's gaps exit 2 — and every split's typo
     try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods output Summary=s;\n", &log));
     try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods select MyTable;\n", &log));
     try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods exclude MyTable;\n", &log));
-    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods trace on;\n", &log));
+    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods trace on / excluded;\n", &log));
     try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "data a; input x; list; datalines;\n1\n;\nrun;\n", &log));
     try std.testing.expect(std.mem.indexOf(u8, log, "The LIST statement is not supported") != null); // message unchanged
 
@@ -4762,12 +6727,12 @@ test "BUG-libnamemidstepboth + BUG-filenamemidstep: mid-PROC globals EXECUTE (pr
     try std.testing.expect(!g_failed and !d3.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, out.items, "1") != null); // listing printed
 
-    // Unsupported ODS OUTPUT mid-PROC stays LOUD — via the hoisted global segment's
+    // Malformed ODS OUTPUT mid-PROC stays LOUD — via the hoisted global segment's
     // handleGlobal arm, captured diags (D-003).
     var d4 = sas.diag.Diagnostics.init(a);
     try interpret(a, &out, &d4, mk ++ "proc print data=d noobs; ods output zzzq; run;\n", null);
     try std.testing.expect(d4.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, try d4.render(), "ODS OUTPUT: unsupported table") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try d4.render(), "ODS OUTPUT: expected table=dataset") != null);
 }
 
 test "GAP-printby-low-tick274: ID∩VAR/dup VAR keep both columns; SPLIT= implies LABEL; NOBYLINE honored; N/DOUBLE/ROUND/WIDTH= stay loud" {
@@ -5506,7 +7471,7 @@ test "global statements: OPTIONS/TITLE/FOOTNOTE/FILENAME/ODS/X accepted, no DATA
     );
 }
 
-test "GAP-odsbatch: ODS destinations accepted-as-listing; SELECT/EXCLUDE/TRACE and unknown OUTPUT names fail loud" {
+test "ODS destination wrappers preserve output and unsupported object or trace options fail loud" {
     // Group A: the `ods pdf; … ods pdf close;` wrap (and every other
     // destination/toggle form) runs and still prints the listing — no error.
     try expectRun(
@@ -5522,10 +7487,10 @@ test "GAP-odsbatch: ODS destinations accepted-as-listing; SELECT/EXCLUDE/TRACE a
     // Group B: captured diagnostics (D-003 — no spawned abort), each naming
     // its own sub-statement.
     inline for (.{
-        .{ "ods select MyTable;\n", "ODS select is not supported yet" },
-        .{ "ods exclude MyTable;\n", "ODS exclude is not supported yet" },
+        .{ "ods select MyTable;\n", "ODS: unsupported selection object" },
+        .{ "ods exclude MyTable;\n", "ODS: unsupported selection object" },
         .{ "ods output Summary=s;\n", "ODS OUTPUT: unsupported table" },
-        .{ "ods trace on;\n", "ODS trace is not supported yet" },
+        .{ "ods trace on / excluded;\n", "ODS TRACE: unsupported option" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
@@ -5605,7 +7570,9 @@ test "GAP-filenameref: FILENAME fileref resolves for INFILE and FILE; PIPE fails
     try interpret(a, &out, &diags, try std.fmt.allocPrint(a,
         "filename piomf \"{s}\";\n" ++
             "data _null_; file piomf; put \"via fileref\"; run;\n" ++
-            "data back; infile piomf; input line $20.; run;\n" ++
+            // STAT-INPUT-001: TRUNCOVER — real SAS 9.4 reads this 11-byte record
+            // with `$20.` under default FLOWOVER as LOST CARD (0 observations).
+            "data back; infile piomf truncover; input line $20.; run;\n" ++
             "proc print data=back; run;\n", .{path}), io_);
     try std.testing.expect(!diags.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, out.items, "via fileref") != null);
@@ -5694,6 +7661,11 @@ test "GAP-listingwidth: LINESIZE=/PAGESIZE= captured (inert), garbage fails loud
     );
     try std.testing.expectEqual(@as(usize, 40), sas.io.global_linesize);
     try std.testing.expectEqual(@as(usize, 10), sas.io.global_pagesize);
+    try expectRun("options nodate nonumber linesize=120 pagesize=max nostimer nofullstimer;\ndata _null_; put 'ready'; run;\n", "ready\n");
+    try std.testing.expectEqual(@as(usize, 120), sas.io.global_linesize);
+    try std.testing.expectEqual(@as(usize, 32767), sas.io.global_pagesize);
+    try expectRun("options ps=MiN;\ndata _null_; put 'ready'; run;\n", "ready\n");
+    try std.testing.expectEqual(@as(usize, 15), sas.io.global_pagesize);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -5767,7 +7739,7 @@ test "BUG-optionsstmtswallow: OPTIONS fails LOUD on typos/unsupported; the inert
             "data _null_; mv = \"&sysparm\"; put \"MACRO=[\" mv \"]\"; run;\n",
         "FUNCTION=[PROBE123 ]\nMACRO=[PROBE123 ]\n",
     );
-    try expectRun("data _null_; sp=sysparm(); put \"DEFAULT=[\" sp \"]\"; run;\n", "DEFAULT=[ ]\n");
+    try expectRun("data _null_; sp=sysparm(); put \"DEFAULT=[\" sp \"]\"; run;\n", "DEFAULT=[  ]\n"); // a blank value is one blank, then the list blank (GAP-putlistblank)
 
     const Case = struct { src: []const u8, msg: []const u8 };
     const cases = [_]Case{
@@ -5790,6 +7762,11 @@ test "BUG-optionsstmtswallow: OPTIONS fails LOUD on typos/unsupported; the inert
         .{ .src = "options firstobs=0;\n", .msg = "Invalid value for the FIRSTOBS option." },
         .{ .src = "options mergenoby=zzz;\n", .msg = "Invalid value for the MERGENOBY option." },
         .{ .src = "options varinitchk=zzz;\n", .msg = "Invalid value for the VARINITCHK option." },
+        .{ .src = "options locale=fr_FR;\n", .msg = "system option LOCALE=fr_FR is not supported" },
+        .{ .src = "options locale;\n", .msg = "Invalid value for the LOCALE option." },
+        .{ .src = "options validmemname=invalid;\n", .msg = "Invalid value for the VALIDMEMNAME option." },
+        .{ .src = "options validmemname=extend;\n", .msg = "system option VALIDMEMNAME=EXTEND is not supported" },
+        .{ .src = "options validmemname;\n", .msg = "Invalid value for the VALIDMEMNAME option." },
         .{ .src = "options validvarname=v8;\n", .msg = "Invalid value for the VALIDVARNAME option." },
         .{ .src = "options dkricond=zzz;\n", .msg = "Invalid value for the DKRICOND option." },
     };
@@ -6053,6 +8030,20 @@ test "TITLE/FOOTNOTE print atop/below a proc listing and persist across procs (G
     ,
         "x\n\n1\n",
     );
+}
+
+test "PROC PRINT FORMAT special lists override stored formats and respect assignment order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var d = sas.diag.Diagnostics.init(a);
+    try interpret(a, &out, &d, "data d; label='case'; x=0.98771303566856; y=2.125; format x y 5.1; run;\n" ++
+        "proc print data=d noobs; format _numeric_ best32. y 5.2; run;\n", null);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "case") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "0.98771303566856") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "2.13") != null);
 }
 
 test "put with a format, and a format statement applied by PROC PRINT (F1)" {
@@ -6649,7 +8640,7 @@ test "GAP-macrooptfamily: documented-but-absent macro options are rc-2 gaps that
     try std.testing.expectEqual(@as(u8, 2), testRc(&d));
 
     // MACRO/NOMACRO/BLOTKEYWORDS: Valid-in EXCLUDES the OPTIONS statement and
-    // real SAS warns + ignores (oracle probes 2026-10-31) — warn, keep the
+    // real SAS warns + ignores — warn, keep the
     // macro facility on, rc 0.
     resetRcSignals();
     out.clearRetainingCapacity();
@@ -6819,7 +8810,12 @@ test "BUG-dropoptfalsewarn: output dataset-option drop=/keep=/rename= of a refer
             "data b3(rename=(e=last)); set a end=e; run;\n" ++
             "data b4(drop=f); set a(in=f) end=e; if f then put \"F\"; run;\n" ++
             "data b5; set a end=e; drop e; if e then put \"LAST5\"; run;\n", null);
-        try std.testing.expect(!diagHas(&diags, "has never been referenced"));
+        // STAT-KEEPDROP-001 (SAS 9.4 runs): an OUTPUT option naming the end=/
+        // in= temp DOES warn — the temp is not in the output descriptor
+        // (`data q14(drop=e); set src end=e;` warns `e`, likewise keep=, rename=
+        // and drop= of an in= flag); only the STATEMENT `drop e;` (b5) is silent.
+        try std.testing.expect(diagHas(&diags, "The variable e in the DROP, KEEP, or RENAME list has never been referenced"));
+        try std.testing.expect(diagHas(&diags, "The variable f in the DROP, KEEP, or RENAME list has never been referenced"));
         try std.testing.expect(std.mem.indexOf(u8, out.items, "LAST") != null); // e really drove the step
         try std.testing.expect(!diags.hasStepErrors());
     }
@@ -6833,7 +8829,7 @@ test "BUG-dropoptfalsewarn: output dataset-option drop=/keep=/rename= of a refer
             "data c(drop=typo); set a end=e; run;\n" ++
             "data c2(keep=x typo); set a; run;\n" ++
             "data c3(rename=(typo=t2)); set a; run;\n", null);
-        try std.testing.expect(diagHas(&diags, "The variable TYPO in the DROP, KEEP, or RENAME list has never been referenced"));
+        try std.testing.expect(diagHas(&diags, "The variable typo in the DROP, KEEP, or RENAME list has never been referenced")); // as written (SAS 9.4)
         try std.testing.expect(!diags.hasStepErrors());
     }
 }
@@ -6883,4 +8879,800 @@ test "FEAT-odsoutput missing objects warn empty noprint close and session reset"
     try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "ods output Moments=m;", &log));
     try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, data ++ "proc print data=d; run;", &log));
     try std.testing.expect(std.mem.indexOf(u8, log, "was not created") == null);
+}
+
+test "native UNIVARIATE SVGs and ODS data use M9 step tie and quantile coordinates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source =
+        "data d; input x @@; datalines;\n-2 -1 -1 0 .5 .5 1 3\n;run;\n" ++
+        "ods graphics on; ods output PPPlot=p QQPlot=q; proc univariate data=d noprint; var x; cdfplot/vscale=proportion; ppplot/normal(mu=0 sigma=1); qqplot/gamma(alpha=2 sigma=1); run;\n" ++
+        "proc sql; select count(*) as rows from p;quit;proc print data=p noobs;run;\n" ++
+        "ods graphics off;proc univariate data=d noprint;var x; qqplot/normal;run;\n" ++
+        "ods graphics on;proc univariate data=d noprint;var x;probplot / normal(mu=0 sigma=1) rotate;run;\n";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const cdf = try dir.dir.readFileAlloc(io_, "opensas-0001-cdf.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, cdf, " V"));
+    try std.testing.expect(std.mem.indexOf(u8, cdf, "class=\"fitted\"") == null);
+    const pp = try dir.dir.readFileAlloc(io_, "opensas-0002-pp.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, pp, "<circle "));
+    try std.testing.expect(std.mem.indexOf(u8, pp, "data-y=\"0.375\" data-observed=\"-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pp, "class=\"reference\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "0.15866") != null);
+    const qq = try dir.dir.readFileAlloc(io_, "opensas-0003-qq.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, qq, "<circle "));
+    try std.testing.expect(std.mem.indexOf(u8, qq, "Gamma quantile") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qq, "class=\"reference\"") == null);
+    const probability = try dir.dir.readFileAlloc(io_, "opensas-0004-probability.svg", a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, probability, "Normal percentile") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probability, "rotate(-90)") != null);
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "opensas-0004-qq.svg", .{}));
+}
+
+test "native plots use listing GPATH grouped CLASS panels escaped labels and preserve existing files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    const program = try std.fmt.allocPrint(a, "data sample; input site $ x; label x='A < B & C'; datalines;\nA 1\nA 2\nA 5\nB 3\nB 4\nB 7\n;run;\n" ++
+        "ods listing gpath='{s}'; ods graphics on; proc univariate data=sample noprint; class site;var x;qqplot/normal(mu=est sigma=est);run;ods graphics off;", .{path});
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    try dir.dir.writeFile(io_, .{ .sub_path = "opensas-0001-qq.svg", .data = "existing" });
+    try interpretNative(a, &out, &d, program, io_, null);
+    try std.testing.expect(!d.hasErrors());
+    const svg = try dir.dir.readFileAlloc(io_, "opensas-0002-qq.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, svg, "class=\"panel\""));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, svg, "<circle "));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, svg, "class=\"reference\""));
+    try std.testing.expect(std.mem.indexOf(u8, svg, "site = A") != null);
+    try std.testing.expect(std.mem.indexOf(u8, svg, "site = B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, svg, "A &lt; B &amp; C") != null);
+    try std.testing.expectEqualStrings("existing", try dir.dir.readFileAlloc(io_, "opensas-0001-qq.svg", a, .limited(64)));
+}
+
+test "native histogram counts fit panels insets and suppression follow the public procedure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source = "data d;input x @@;datalines;\n0.12 0.23 0.31 0.48 0.52 0.76 0.87 1.03 1.29 1.36 1.70 2.28 2.74 3.52 4.85 6.21\n;run;\n" ++
+        "title 'Breaking Strength';ods graphics on;proc univariate data=d noprint;var x;histogram x / endpoints=0 to 8 by 2 barlabel=count normal(fill noprint) outhistogram=bins;inset n mean='Average' / position=nw;" ++
+        "cdf x / normal odstitle=title;inset normal(mu sigma) /format=6.2;" ++
+        "histogram x / noplot;run;proc print data=bins noobs;run;" ++
+        "ods graphics off;proc univariate data=d noprint;histogram x /outhistogram=still;run;proc print data=still;run;";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const hist = try dir.dir.readFileAlloc(io_, "opensas-0001-histogram.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, hist, "class=\"bar\""));
+    try std.testing.expect(std.mem.indexOf(u8, hist, "data-count=\"11\" data-height=\"68.75\"") != null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, hist, "class=\"bar-label\""));
+    try std.testing.expect(std.mem.indexOf(u8, hist, ">Average</text>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hist, ">1.766875</text>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hist, "class=\"density-fill\"") != null);
+    const cdf = try dir.dir.readFileAlloc(io_, "opensas-0002-cdf.svg", a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, cdf, "Breaking Strength") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cdf, ">1.77</text>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cdf, ">1.76</text>") != null);
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "opensas-0003-histogram.svg", .{}));
+}
+
+test "interpretEmbedded retains histogram SVG without a filesystem" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    var svgs: std.ArrayList(sas.proc.native_graphics.Graphic) = .empty;
+    const source =
+        \\data d; input x @@; datalines;
+        \\1 2 2 3 5
+        \\; run;
+        \\ods graphics on;
+        \\proc univariate data=d noprint; var x; histogram x; run;
+    ;
+    try interpretEmbedded(a, &out, &d, source, &svgs);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expectEqual(@as(usize, 1), svgs.items.len);
+    try std.testing.expectEqualStrings("histogram", svgs.items[0].kind);
+    try std.testing.expect(std.mem.indexOf(u8, svgs.items[0].bytes, "<svg") != null);
+    try std.testing.expect(std.mem.indexOf(u8, svgs.items[0].bytes, "data-kind=\"histogram\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try d.render(), "SVG graphic retained (histogram)") != null);
+}
+
+test "interpretEmbedded keeps the plots drawn before a step that stops the run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    var svgs: std.ArrayList(sas.proc.native_graphics.Graphic) = .empty;
+    const source =
+        \\data d; input x @@; datalines;
+        \\1 2 2 3 5
+        \\; run;
+        \\ods graphics on;
+        \\proc univariate data=d noprint; var x; histogram x; run;
+        \\proc sort data=d; bogus x; run;
+    ;
+    interpretEmbedded(a, &out, &d, source, &svgs) catch {};
+    try std.testing.expect(d.hasErrors());
+    try std.testing.expectEqual(@as(usize, 1), svgs.items.len);
+    try std.testing.expectEqualStrings("histogram", svgs.items[0].kind);
+}
+
+test "comparative histogram aligns class bars and renders a kernel grid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source = "data d;input g x @@;datalines;\n0 1 0 2 0 3 0 4 1 5 1 6 1 7 1 8\n;run;ods graphics on;proc univariate data=d noprint;class g;var x;histogram x /kernel(c=.6) vscale=count;inset n mean std /pos=ne;run;";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const hist = try dir.dir.readFileAlloc(io_, "opensas-0001-histogram.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, hist, "class=\"panel\""));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, hist, "class=\"kernel\""));
+    try std.testing.expect(std.mem.indexOf(u8, hist, "g = 1") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, hist, "data-pos=\"ne\""));
+    try std.testing.expect(std.mem.indexOf(u8, hist, ">Count</text>") != null);
+}
+
+test "CORR native geometry reproduces M9 ellipses and matrix cells" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source = "data d;input x y z @@;datalines;\n1 8 4 2 6 1 2 6 5 3 2 2 4 5 6 5 3 2 6 1 5 8 4 8 9 1 3\n;run;ods graphics on;" ++
+        "proc corr data=d plots=(scatter(ellipse=confidence alpha=.1) scatter(ellipse=prediction alpha=.1));var x;with y;run;" ++
+        "proc corr data=d plots=matrix(nvar=2 nwith=1);var x z; with y z;run;" ++
+        "proc corr data=d plots=matrix(hist);var x y z;run;";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const ci = try dir.dir.readFileAlloc(io_, "opensas-0001-scatter.svg", a, .limited(1 << 20));
+    const pred = try dir.dir.readFileAlloc(io_, "opensas-0002-scatter.svg", a, .limited(1 << 20));
+    // F(2,7) gives first transformed vertices (502.77,320.76) and
+    // (859.29,470.96). The prediction contour is clipped by the frame.
+    try std.testing.expect(std.mem.indexOf(u8, ci, "data-factor=\"0.82728687011844") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ci, "M502.77 320.76") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pred, "M859.29 470.96") != null);
+    try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, ci, "class=\"point\""));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ci, "data-x=\"2\" data-y=\"6\""));
+    const rect = try dir.dir.readFileAlloc(io_, "opensas-0003-matrix.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, rect, "class=\"panel\""));
+    try std.testing.expectEqual(@as(usize, 18), std.mem.count(u8, rect, "class=\"point\""));
+    try std.testing.expect(std.mem.indexOf(u8, rect, "data-x-variable=\"z\" data-y-variable=\"y\"") != null);
+    const mat = try dir.dir.readFileAlloc(io_, "opensas-0004-matrix.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, mat, "class=\"panel\""));
+    try std.testing.expectEqual(@as(usize, 54), std.mem.count(u8, mat, "class=\"point\""));
+    try std.testing.expect(std.mem.count(u8, mat, "class=\"bin\"") >= 3);
+}
+
+test "CORR partial residual coordinates and degenerate, missing and suppressed plots" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source = "data d;input x y k k2 flat @@;datalines;\n9 10 -1 -2 4 7 6 -1 -2 4 13 0 1 2 4 11 4 1 2 4 . 12 3 6 4 12 . 0 0 4\n;run;ods graphics on;" ++
+        "proc corr data=d plots=scatter(ellipse=none);var x y;partial k k2;run;" ++
+        "proc corr data=d plots=scatter;var flat;with y;run;" ++
+        "proc corr data=d plots(maxpoints=3)=scatter;var x y;run;proc corr data=d plots=none;var x y;run;" ++
+        "proc corr data=d;var x y;run;proc corr data=d noprint plots=matrix;var x y;run;" ++
+        "ods graphics off;proc corr data=d plots=scatter;var x y;run;";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const partial = try dir.dir.readFileAlloc(io_, "opensas-0001-scatter.svg", a, .limited(1 << 20));
+    for ([_][]const u8{ "data-x=\"1\" data-y=\"2\"", "data-x=\"-1\" data-y=\"-2\"", "data-x=\"1\" data-y=\"-2\"", "data-x=\"-1\" data-y=\"2\"", "x residual" }) |part| try std.testing.expect(std.mem.indexOf(u8, partial, part) != null);
+    const flat = try dir.dir.readFileAlloc(io_, "opensas-0002-scatter.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, flat, "class=\"point\""));
+    try std.testing.expect(std.mem.indexOf(u8, flat, "class=\"ellipse\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "class=\"legend\"") == null);
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "opensas-0003-scatter.svg", .{}));
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "opensas-0003-matrix.svg", .{}));
+    try std.testing.expect(std.mem.indexOf(u8, try d.render(), "Scatter plots with more than 3 points have been suppressed") != null);
+}
+
+test "ODS listing selections expire while NONE persists and captured tables survive exclusion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    try interpret(a, &out, &d,
+        "data sample;input x;datalines;\n1\n3\n5\n;\nrun;\n" ++
+        "ods select Moments;proc univariate data=sample;var x;run;\n" ++
+        "ods listing exclude Moments;ods output Moments=captured;proc univariate data=sample;var x;run;\n" ++
+        "ods select none;proc print data=sample;run;proc print data=sample;run;\n" ++
+        "ods select all;proc print data=captured noobs;var Label1;run;\n" ++
+        "ods listing close;proc print data=sample;run;ods listing;\n" ++
+        "proc univariate data=sample;var x;run;\n", null);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.items, "Moments\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.items, "Basic Statistical Measures"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.items, "The UNIVARIATE Procedure"));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "Label1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "Obs   x") == null);
+}
+
+test "ODS TRACE follows selected CORR object paths independently in each BY group" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diagnostics = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    try interpret(a, &out, &diagnostics,
+        "data d;input site $ x y;datalines;\nA 1 3\nA 2 1\nA 5 4\nB 3 2\nB 4 6\nB 7 5\n;\nrun;\n" ++
+        "ods trace on;ods select PearsonCorr;proc corr data=d;by site;var x y;run;ods trace off;\n", null);
+    try std.testing.expect(!diagnostics.hasErrors());
+    const log = try diagnostics.render();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "Output Added:"));
+    for ([_][]const u8{ "Name:       PearsonCorr", "Label:      Pearson Correlations", "Template:   base.corr.StackedMatrix" }) |line|
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, line));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Path:       Corr.ByGroup1.PearsonCorr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "Path:       Corr.ByGroup2.PearsonCorr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "Simple Statistics") == null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.items, "Pearson Correlation Coefficients"));
+}
+
+test "FREQ graph geometry uses ordered weighted counts, test proportions and null cells" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source = "ods graphics on;data gce;input r c w @@;datalines;\n1 1 3 1 2 1 1 3 0 2 1 0 2 2 2 2 3 2\n;run;" ++
+        "proc freq data=gce;weight w/zeros;tables r*c/plots(only)=freqplot(twoway=cluster scale=percent);run;" ++
+        "data grades;input label $ n @@;datalines;\nC 3 A 1 B 2\n;run;proc freq data=grades order=data;weight n;tables label/plots(only)=cumfreqplot(type=dotplot scale=percent);run;" ++
+        "data g;input r n @@;datalines;\n1 2 2 7 3 1\n;run;proc freq data=g;weight n / zeros;tables r/chisq(testp=(.2 .3 .5)) plots(only)=deviationplot;run;" ++
+        "ods graphics off;proc freq data=g;weight n;tables r /plots=freqplot;run;";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const cluster = try dir.dir.readFileAlloc(io_, "opensas-0001-freqplot.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, cluster, "class=\"bar\""));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, cluster, "data-count=\"0\" data-value=\"0\""));
+    try std.testing.expect(std.mem.indexOf(u8, cluster, "data-count=\"3\" data-value=\"37.5\"") != null);
+    const cum = try dir.dir.readFileAlloc(io_, "opensas-0002-cumfreqplot.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, cum, "class=\"dot\""));
+    try std.testing.expect(std.mem.indexOf(u8, cum, "cx=\"368.50\" cy=\"320.33\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cum, "data-count=\"2\" data-value=\"100\"") != null);
+    const dev = try dir.dir.readFileAlloc(io_, "opensas-0003-deviationplot.svg", a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, dev, "data-count=\"7\" data-value=\"1.333333") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dev, "data-count=\"1\" data-value=\"-0.8\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dev, "Pr &gt; ChiSq   0.0140") != null);
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "opensas-0004-freqplot.svg", .{}));
+}
+test "FREQ mosaic and agreement geometry preserve margins and diagonal counts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source = "ods graphics on;data g;input r c n @@;datalines;\n1 1 4 1 2 2 2 1 1 2 2 3\n;run;proc freq data=g;weight n;tables r*c /plots(only)=mosaicplot;tables r*c /agree plots(only)=agreeplot;run;" ++
+        "proc freq data=g;weight n;tables r*c /agree plots=none;run;proc freq data=g noprint;weight n;tables r*c /plots=mosaicplot;run;";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const mosaic = try dir.dir.readFileAlloc(io_, "opensas-0001-mosaicplot.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, mosaic, "class=\"tile\""));
+    try std.testing.expect(std.mem.indexOf(u8, mosaic, "data-count=\"4\" data-value=\"0.4\"") != null);
+    const agree = try dir.dir.readFileAlloc(io_, "opensas-0002-agreeplot.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, agree, "class=\"exact\""));
+    try std.testing.expect(std.mem.indexOf(u8, agree, "class=\"exact\" x=\"102.00\" y=\"304.00\" width=\"160.00\" height=\"160.00\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agree, "class=\"exact\" x=\"382.00\" y=\"64.00\" width=\"120.00\" height=\"120.00\"") != null);
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "opensas-0003-agreeplot.svg", .{}));
+}
+
+test "FREQ grouped horizontal dots use column facets and row levels in the saved analysis order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source = "ods graphics on;data d;input r $ c $ n @@;datalines;\nBlue West 2 Green West 3 Blue East 5 Green East 1\n;run;" ++
+        "proc freq data=d order=data;weight n;tables r*c /plots(only)=freqplot(type=dotplot scale=grouppercent);run;";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const plot = try dir.dir.readFileAlloc(io_, "opensas-0001-freqplot.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, plot, "class=\"panel\""));
+    try std.testing.expect(std.mem.indexOf(u8, plot, ">c = West</text>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plot, "data-count=\"2\" data-value=\"40\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plot, "data-count=\"5\" data-value=\"83.333333") != null);
+}
+
+test "QQPLOT percentile axes use theoretical quantiles, reference units and rotated orientation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const source = "data d;input x @@;datalines;\n.8 1 1.8 2.5 4 6 10.5 14\n;run;ods graphics on;proc univariate data=d noprint;var x;" ++
+        "qqplot /lognormal(sigma=.5) square pctlaxis(grid label='Population percentile' pctlorder=25 50 75) href=.8 to 1.2 by .2 vref=2 to 6 by 2;" ++
+        "qqplot /normal rotate pctlaxis(grid pctlorder=25 50 75);probplot /lognormal(sigma=.5) href=95;run;";
+    try interpretNative(a, &out, &d, source, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const lognormal = try dir.dir.readFileAlloc(io_, "opensas-0001-qq.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, lognormal, "class=\"href\""));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, lognormal, "class=\"vref\""));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, lognormal, "class=\"percentile-grid\""));
+    try std.testing.expect(std.mem.indexOf(u8, lognormal, ">Population percentile</text>") != null);
+    // exp(0.5 * Phi^-1(0.25)) and exp(0.5 * Phi^-1(0.5)).
+    try std.testing.expect(std.mem.indexOf(u8, lognormal, "data-percent=\"25\" data-quantile=\"0.713734") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lognormal, "data-percent=\"50\" data-quantile=\"1\" text-anchor=\"middle\"") != null);
+    const normal = try dir.dir.readFileAlloc(io_, "opensas-0002-qq.svg", a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, normal, "data-percent=\"25\" data-quantile=\"-0.674489") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "data-percent=\"50\" data-quantile=\"0\" text-anchor=\"start\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "rotate(90)\">Normal percentile</text>") != null);
+    const prob = try dir.dir.readFileAlloc(io_, "opensas-0003-probability.svg", a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, prob, "class=\"href\" data-value=\"95\" data-position=\"2.2760166085") != null);
+}
+
+test "ODS graph selection routes qualified M9 paths and keeps QQ point capture independent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const src = "data t;input g x y @@;datalines;\n1 1 2 1 2 3 1 3 1 2 2 3 2 3 1 2 1 2\n;run;ods graphics on;ods trace on;" ++
+        "ods select Histogram;ods output QQPlot=points;proc univariate data=t noprint;var x;histogram;qqplot;run;ods output close;" ++
+        "ods select Corr.ByGroup2.'Scatter Plots'n.ScatterPlot;proc corr data=t plots=(matrix scatter);by g;var x y;run;" ++
+        "ods select Freq.ByGroup1.Table2.MosaicPlot;proc freq data=t;by g;tables x /plots=freqplot;tables x*y /plots=mosaicplot;run;" ++
+        "ods trace off;ods listing close;proc univariate data=t noprint;var x; histogram;run;ods listing;proc print data=points;run;";
+    try interpretNative(a, &out, &d, src, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const log = try d.render();
+    for ([_][]const u8{ "Univariate.x.Histogram.Histogram", "Corr.ByGroup2.'Scatter Plots'n.ScatterPlot", "Freq.ByGroup1.Table2.MosaicPlot", "Template:   base.univariate.Graphics.Histogram", "Label:      y by x", "Template:   Base.Freq.Graphics.MosaicPlot" }) |part|
+        try std.testing.expect(std.mem.indexOf(u8, log, part) != null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log, "Output Added:"));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "Quantile") != null);
+    for ([_][]const u8{ "opensas-0001-histogram.svg", "opensas-0002-scatter.svg", "opensas-0003-mosaicplot.svg" }) |file|
+        try dir.dir.access(io_, file, .{});
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "opensas-0004-histogram.svg", .{}));
+}
+
+test "comparative histograms paginate class cells, align levels and retain total proportions across pages" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const src = "data t;input machine $ year x @@;datalines;\nA 2002 1 A 2003 2 A 2003 4 B 2002 5 B 2002 9 B 2003 10 C 2002 3 C 2002 5\n;run;" ++
+        "ods graphics on;proc univariate data=t noprint;class machine year /keylevel=('A' '2003');var x;histogram /nrows=2 ncols=2 vaxis=0 35 70 100 cprop intertile=1;run;";
+    try interpretNative(a, &out, &d, src, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const grid = try dir.dir.readFileAlloc(io_, "opensas-0001-histogram.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, grid, "class=\"panel\""));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, grid, ">35</text>"));
+    try std.testing.expect(std.mem.indexOf(u8, grid, "data-row=\"1\" data-column=\"1\" transform=\"translate(0 0)\"><text class=\"facet\" x=\"88\" y=\"61\">machine = A   year = 2003") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grid, "data-row=\"2\" data-column=\"1\" transform=\"translate(0 0)\"><text class=\"facet\" x=\"88\" y=\"281\">machine = B   year = 2003") != null);
+    const last_page = try dir.dir.readFileAlloc(io_, "opensas-0002-histogram.svg", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, last_page, "class=\"panel\""));
+    try std.testing.expect(std.mem.indexOf(u8, last_page, "data-row=\"1\" data-column=\"2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last_page, "data-proportion=\"0.25\"") != null);
+}
+
+test "histogram statistical insets reuse EDF bounds, formatted skewness and labeled reference lines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    const src = "data t;input x @@;datalines;\n1 2 3 4 5 6 7 8\n;run;ods graphics on;" ++
+        "proc univariate data=t noprint;var x;histogram / normal(w=3) href=0 hreflabel='Lower bound' vref=25 vreflabel='Quarter';inset n skewness(5.3) normal(ksdpval) /pos=ne format=6.3 cfill=blank;run;";
+    try interpretNative(a, &out, &d, src, io_, path);
+    try std.testing.expect(!d.hasErrors());
+    const hist = try dir.dir.readFileAlloc(io_, "opensas-0001-histogram.svg", a, .limited(1 << 20));
+    for ([_][]const u8{ "class=\"href\" data-value=\"0\"", ">Lower bound</text>", "class=\"vref\" data-value=\"25\"", ">Quarter</text>", ">Skewness</text>", ">0.000</text>", ">Pr &gt; D</text>", ">&gt;0.150</text>" }) |part|
+        try std.testing.expect(std.mem.indexOf(u8, hist, part) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "Pr > D >0.150") != null);
+}
+
+test "unmatched ODS OUTPUT warns and lets CORR and later steps run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = sas.diag.Diagnostics.init(a);
+    var listing: std.ArrayList(u8) = .empty;
+    try interpret(a, &listing, &d, "data d;input x y;datalines;\n1 2\n2 1\n3 4\n;\nrun;\n" ++
+        "ods output DoesNotExist=bad;proc corr data=d;var x y;run;ods output close;\n" ++
+        "data _null_; file print; e=exist('work.bad');put 'CAPTURE_EXISTS=' e;run;\n", null);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expect(std.mem.indexOf(u8, try d.render(), "Output 'DoesNotExist' was not created") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listing.items, "Pearson Correlation Coefficients") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listing.items, "CAPTURE_EXISTS=0") != null);
+}
+
+test "STAT-COMMON-002 VALIDMEMNAME compatible and alias preserve ordinary member access" {
+    try expectRun("options validmemname=compatible; data work.Mixed; x=42; run; options validmemname=compat; data _null_; set WORK.mixed; put x; run;", "42\n");
+}
+
+test "STAT-COMMON-002 en_US locale retains US numeric formatting" {
+    try expectRun("options locale='en_US'; data _null_; x=1234.5; put x comma10.2; run;", "  1,234.50\n");
+}
+
+test "STAT-COMMON-002 prelude option status distinguishes supported values, gaps and malformed input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    defer resetRcSignals();
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options validmemname=compatible locale=en_US;", &log));
+    try std.testing.expectEqualStrings("", log);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options validmemname=compat locale='en_US';", &log));
+    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "options validmemname=extend;", &log));
+    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "options locale=fr_FR;", &log));
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options validmemname=wrong;", &log));
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options locale=;", &log));
+}
+
+test "REG CLI executes ordinary models and ADD DELETE REFIT PRINT RUN continuation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    try interpret(a,&out,&d,
+        "data sample; input x y z; datalines;\n1 2 1\n2 5 0\n3 5 1\n4 8 0\n5 9 1\n;run;" ++
+        "proc reg data=sample; var z; model y=x; run; refit; run; add z; print; run; delete z; refit; print; run; quit;" ++
+        "data _null_; put 'after-reg'; run;",null);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expectEqual(@as(usize,3),std.mem.count(u8,out.items,"Analysis of Variance"));
+    try std.testing.expect(std.mem.indexOf(u8,out.items,"Model: MODEL1.1")!=null);
+    try std.testing.expect(std.mem.indexOf(u8,out.items,"Model: MODEL1.2")!=null);
+    try std.testing.expect(std.mem.indexOf(u8,out.items,"after-reg")!=null);
+}
+
+test "REG CLI RUN QUIT and new DATA step do not leak interactive state" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a=arena.allocator();
+    var d=sas.diag.Diagnostics.init(a);
+    var out:std.ArrayList(u8)=.empty;
+    try interpret(a,&out,&d,"data sample;input x y;datalines;\n1 2\n2 3\n3 5\n;run;proc reg noprint;model y=x;run;quit;data _null_;put 'done';run;",null);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expect(std.mem.indexOf(u8,out.items,"The REG Procedure")==null);
+    try std.testing.expect(std.mem.indexOf(u8,out.items,"done")!=null);
+}
+
+
+test "REG graphics warning contributes rc 1 without a step error" {
+    var arena=std.heap.ArenaAllocator.init(std.testing.allocator); defer arena.deinit();
+    resetRcSignals(); defer resetRcSignals();
+    var d=sas.diag.Diagnostics.init(arena.allocator());
+    try d.warnStatus(0,"You must enable ODS graphics before requesting plots with the PLOTS option in the PROC REG statement.",.{});
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expect(!d.hasStepErrors());
+    try std.testing.expectEqual(@as(u8,1),processExitCode(&d));
+}
+
+test "REG built-in CLASS is shared by direct procedure and DATA SET input" {
+    var arena=std.heap.ArenaAllocator.init(std.testing.allocator); defer arena.deinit(); const a=arena.allocator();
+    var d=sas.diag.Diagnostics.init(a); var out:std.ArrayList(u8)=.empty;
+    try interpret(a,&out,&d,"proc reg data=sashelp.class;model Weight=Height;run;quit;data copy;set sashelp.class;run;proc reg data=copy;model Weight=Height;run;quit;",null);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expectEqual(@as(usize,2),std.mem.count(u8,out.items,"Number of Observations Used 19"));
+    try std.testing.expectEqual(@as(usize,2),std.mem.count(u8,out.items,"7193.24912" )/2);
+}
+
+test "STAT-COMMON-004 PRINT panels preserve every column row and observation number" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = sas.io.global_linesize;
+    defer sas.io.global_linesize = saved;
+    var out: std.ArrayList(u8) = .empty;
+    var d = sas.diag.Diagnostics.init(a);
+    try interpret(a, &out, &d,
+        "options linesize=50; data sample; input a b c d; datalines;\n11 22 33 44\n55 66 77 88\n;\nrun; proc print data=sample; format _numeric_ 20.; run;", null);
+    try std.testing.expect(!d.hasErrors());
+    var actual = std.mem.tokenizeAny(u8, out.items, " \t\r\n");
+    var expected = std.mem.tokenizeAny(u8, "Obs a b 1 11 22 2 55 66 Obs c d 1 33 44 2 77 88", " ");
+    while (expected.next()) |token| try std.testing.expectEqualStrings(token, actual.next() orelse return error.TestUnexpectedResult);
+    try std.testing.expect(actual.next() == null);
+    const panels = try printPanelEnds(a, &.{ 7, 6, 9, 8, 32, 32, 32, 32, 32 }, 160, 0);
+    try std.testing.expectEqualSlices(usize, &.{ 6, 9 }, panels);
+    try std.testing.expectEqualSlices(usize, &.{4}, try printPanelEnds(a, &.{ 20, 20, 20, 20 }, 120, 0));
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, try printPanelEnds(a, &.{ 80, 20 }, 40, 0));
+}
+
+
+test "STAT-TTEST-004 PRINT capital headers preserve cells LABEL and explicit SPLIT" {
+    const old_linesize = sas.io.global_linesize;
+    defer sas.io.global_linesize = old_linesize;
+    sas.io.global_linesize = 160;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = sas.dataset.Dataset.init(a, "dates");
+    _ = try ds.addColumn("DepartDate", .num);
+    _ = try ds.addColumn("ReturnDate", .num);
+    ds.setFormat("DepartDate", "mmddyy8.");
+    ds.setFormat("ReturnDate", "mmddyy8.");
+    try ds.appendRow(&.{ .{ .num = 0 }, .{ .num = 1 } });
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    try printTable(a, &out, &ds, null, .{ .noobs = true }, &d, null);
+    var words = std.mem.tokenizeAny(u8, out.items, " \n\r\t");
+    for ([_][]const u8{ "Depart", "Return", "Date", "Date", "01/01/60", "01/02/60" }) |word| try std.testing.expectEqualStrings(word, words.next().?);
+    try std.testing.expect(words.next() == null);
+    ds.setLabel("DepartDate", "DepartureDateLabel");
+    out.clearRetainingCapacity();
+    try printTable(a, &out, &ds, null, .{ .noobs = true, .label = true }, &d, null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "DepartureDateLabel") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "ReturnDate") != null);
+    ds.setLabel("DepartDate", "Trip*Date");
+    out.clearRetainingCapacity();
+    try printTable(a, &out, &ds, null, .{ .noobs = true, .label = true, .split = '*' }, &d, null);
+    words = std.mem.tokenizeAny(u8, out.items, " \n\r\t");
+    for ([_][]const u8{ "Trip", "Date", "ReturnDate", "01/01/60", "01/02/60" }) |word| try std.testing.expectEqualStrings(word, words.next().?);
+    try std.testing.expect(words.next() == null);
+    try std.testing.expectEqual(@as(usize, 12), headerWidth(.{ .name = "LONGHEADINGX", .type = .num, .format = "8.2" }, .{}));
+    try std.testing.expectEqualStrings("", try d.render());
+}
+
+
+test "GLM005 retained RUN ignores late declarations and QUIT closes without replay" {
+    try expectRun("ods graphics off; data sample; input x y; datalines;\n0 1\n1 2\n2 2\n;\nrun; proc glm data=sample noprint; model y=x; run; absorb absent; weight absent; freq absent; id absent; by absent; run; quit; data _null_; put 'AFTER'; run;", "AFTER\n");
+    var arena=std.heap.ArenaAllocator.init(std.testing.allocator); defer arena.deinit();
+    const a=arena.allocator(); var out:std.ArrayList(u8)=.empty; var log:[]const u8="";
+    defer resetRcSignals();
+    const status=try rcOf(a,&out,"ods graphics off; data sample; x=1; y=2; run; proc glm data=sample noprint; model y=; run; model y=x; run;",&log);
+    try std.testing.expectEqual(@as(u8,1),status);
+    try std.testing.expect(std.mem.indexOf(u8,log,"cannot be redeclared")!=null);
+}
+
+test "LOGISTIC018 FILENAME TEMP lifecycle bare INCLUDE and user path preservation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const iov = std.Io.Threaded.global_single_threaded.io();
+    var d = sas.diag.Diagnostics.init(a);
+    var out: std.ArrayList(u8) = .empty;
+    try interpret(a, &out, &d, "filename scratch temp;\n" ++
+        "data _null_; file scratch; put 'data _null_; put 314159; run;'; run;\n" ++
+        "%include scratch;\n", iov);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expectEqualStrings("314159\n", out.items);
+    const path = findFileref("scratch").?;
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(iov, path, .{}));
+    try std.testing.expectEqual(@as(usize, 0), temporary_filenames.items.len);
+    var d2 = sas.diag.Diagnostics.init(a);
+    var out2: std.ArrayList(u8) = .empty;
+    try interpret(a, &out2, &d2,
+        "filename scratch temp;\n" ++
+        "data _null_; file scratch; put 'data _null_; put 271828; run;'; run;\n" ++
+        "%include scratch;\n" ++
+        "filename scratch clear;\n", iov);
+    try std.testing.expect(!d2.hasErrors());
+    try std.testing.expectEqualStrings("271828\n", out2.items);
+    try std.testing.expect(findFileref("scratch") == null);
+    fileref_count = 0;
+    defer {
+        cleanupTemporaryFilenames();
+        fileref_count = 0;
+    }
+    try registerTemporaryFilename(a, &d, 0, "owned");
+    const old = findFileref("owned").?;
+    try registerTemporaryFilename(a, &d, 0, "owned");
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(iov, old, .{}));
+    const fresh = findFileref("owned").?;
+    const user_path = ".zig-cache/logistic018-user-file.sas";
+    defer Io.Dir.cwd().deleteFile(iov, user_path) catch {};
+    try std.testing.expect(sas.io.writeFileRaw(user_path, "user contents"));
+    try registerFileref(&d, 0, "user", user_path);
+    try registerTemporaryFilename(a, &d, 0, "rebound");
+    const rebound = findFileref("rebound").?;
+    try registerFileref(&d, 0, "rebound", user_path);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(iov, rebound, .{}));
+    try registerTemporaryFilename(a, &d, 0, "readtime");
+    const readtime = findFileref("readtime").?;
+    registerFilerefReadTime("readtime", user_path);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(iov, readtime, .{}));
+    clearFileref("_all_");
+    try std.testing.expectEqual(@as(usize, 0), fileref_count);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(iov, fresh, .{}));
+    try std.testing.expectEqualStrings("user contents", try Io.Dir.cwd().readFileAlloc(iov, user_path, a, .limited(128)));
+}
+
+// STAT-FREQ-020 (S154 ch.47 "In-Database Computation", PDF pp. 3162-3163):
+// opensas has no SAS/ACCESS engine, so a DBMS libref — the only way a table
+// reaches FREQ in-database computation — must be rejected at the LIBNAME
+// statement, in the path-less `libname x engine options;` form as well as the
+// path form. The path-less form used to be skipped silently.
+test "STAT-FREQ-020 path-less DBMS LIBNAME is diagnosed, never silently inert" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    // the ten DBMS the chapter names, by their SAS/ACCESS engine names
+    for ([_][]const u8{ "aster", "db2", "greenplm", "hadoop", "hawq", "impala", "netezza", "oracle", "saphana", "teradata" }) |e| {
+        const src = try std.fmt.allocPrint(a, "libname td {s} server=h user=u password=p;\n", .{e});
+        try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, src, &log));
+        const msg = try std.fmt.allocPrint(a, "The {s} engine cannot be found.", .{e});
+        try std.testing.expect(std.mem.indexOf(u8, log, msg) != null);
+    }
+    // a documented base engine without a path keeps the gap class
+    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "libname t spde datapath=x;\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "LIBNAME engine spde is not supported (BASE/V9/XPORT only)") != null);
+    // controls: the path-less management forms stay clean
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "libname t clear;\ndata _null_; run;\n", &log));
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "libname t list;\ndata _null_; run;\n", &log));
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "libname t;\ndata _null_; run;\n", &log));
+}
+
+// GH#65 ISS-nocardimage: NOCARDIMAGE (the SAS 9.4 default) is accepted and the
+// run continues; CARDIMAGE and ERRORABEND are real options opensas does not
+// implement — rc 2 "not implemented", never rc 1 "not recognized".
+test "GH#65 NOCARDIMAGE is inert; CARDIMAGE and ERRORABEND are loud gaps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options nocardimage;\ndata _null_; put 'RAN'; run;\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "RAN") != null);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options NoCardImage noerrorabend nodate;\ndata _null_; put 'RAN'; run;\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "RAN") != null);
+    for ([_][]const u8{ "cardimage", "errorabend" }) |opt| {
+        const src = try std.fmt.allocPrint(a, "options {s};\ndata _null_; put 'RAN'; run;\n", .{opt});
+        try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, src, &log));
+        const want = try std.fmt.allocPrint(a, "system option {s} is not implemented", .{opt});
+        try std.testing.expect(std.mem.indexOf(u8, log, want) != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "not recognized") == null);
+    }
+}
+
+// STAT-FREQ-020: SQLGENERATION= (OPTIONS and LIBNAME). Accepted forms and the
+// two rejection messages are those of a SAS 9.4M9 run; the option
+// is inert because no DBMS table can exist in opensas (test above).
+test "STAT-FREQ-020 SQLGENERATION option forms, user errors and unverified gaps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const ok = [_][]const u8{
+        "options sqlgeneration=none;\n",
+        "options sqlgeneration=DBMS;\n",
+        "options sqlgeneration='';\n",
+        "options sqlgeneration=(none dbms='TERADATA');\n",
+        "options sqlgeneration=(dbms excludedb='ORACLE' excludeproc=\"teradata='freq'\");\n",
+        "options sqlgeneration=none nodate;\n", // the rest of the statement still applies
+        "libname bx base \".\" sqlgeneration=dbms;\n",
+    };
+    for (ok) |s| {
+        const src = try std.fmt.allocPrint(a, "{s}data _null_; run;\n", .{s});
+        try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, src, &log));
+    }
+    // equivalence: FREQ output is byte-identical with and without the option
+    const prog = "data a; input x $ @@; datalines;\np q p r\n;\nproc freq data=a; tables x; run;\n";
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, prog, &log));
+    const plain = try a.dupe(u8, out.items);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options sqlgeneration=dbms;\n" ++ prog, &log));
+    try std.testing.expectEqualStrings(plain, out.items);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Frequency") != null);
+    // user errors, SAS wording (ERROR 14-12 / 26-12)
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options sqlgeneration=bogus;\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Invalid option value BOGUS for SAS option SQLGENERATION.") != null);
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options sqlgeneration;\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Expect an equal sign and value to follow SAS option SQLGENERATION.") != null);
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options sqlgeneration='bogus';\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Invalid option value BOGUS for SAS option SQLGENERATION.") != null);
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options sqlgeneration=(bogus);\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Invalid option value (BOGUS) for SAS option SQLGENERATION.") != null);
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options sqlgeneration=(dbms foo='x');\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Invalid option value (DBMS FOO='X') for SAS option SQLGENERATION.") != null);
+    // LIBNAME: ERROR 23-7 + Error in the LIBNAME statement (SAS wording, rc 1)
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "libname bx base \".\" sqlgeneration=bogus;\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Invalid value for the SQLGENERATION option.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "Error in the LIBNAME statement.") != null);
+    // value classes never observed on SAS: loud gap, never silently inert
+    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "options sqlgeneration=5;\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "SQLGENERATION= value form is not supported") != null);
+    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "libname bx base \".\" sqlgeneration=5;\n", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "LIBNAME option SQLGENERATION= value form is not supported") != null);
+}
+
+// STAT-FREQ-020 (S154 ch.47 "Computational Resources", PDF pp. 3238-3239):
+// SAS degrades on memory exhaustion by dropping the variable with the most
+// levels and building the remaining tables. opensas does NOT implement that;
+// the guarantee asserted here is the fail-loud one: at EVERY allocation
+// failure point of a FREQ run, the run either fails (OutOfMemory propagated or
+// an ERROR recorded) or produces the complete, correct listing. Partial
+// tables with a clean status would be silent wrong output.
+test "STAT-FREQ-020 FREQ under allocation failure never yields a clean partial listing" {
+    const src =
+        "data a; input x y z @@; datalines;\n" ++
+        "1 1 1 1 2 1 2 2 2 3 1 2 2 1 1\n" ++
+        ";\n" ++
+        "proc freq data=a; tables x*y*z / list sparse; tables x*y / chisq norow nocol; run;\n";
+    var ref_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ref_arena.deinit();
+    var count = std.testing.FailingAllocator.init(ref_arena.allocator(), .{});
+    var ref_out: std.ArrayList(u8) = .empty;
+    var ref_log: []const u8 = "";
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(count.allocator(), &ref_out, src, &ref_log));
+    const total = count.allocations;
+    try std.testing.expect(total > 0);
+    // the listing really holds the multiway table: 3*2*2 = 12 SPARSE rows
+    try std.testing.expect(std.mem.indexOf(u8, ref_out.items, "Frequency") != null);
+    var idx: usize = 0;
+    var loud: usize = 0;
+    while (idx < total) : (idx += 1) {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var fa = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = idx });
+        var out: std.ArrayList(u8) = .empty;
+        var log: []const u8 = "";
+        const rc = rcOf(fa.allocator(), &out, src, &log) catch |e| {
+            try std.testing.expectEqual(error.OutOfMemory, e);
+            loud += 1;
+            continue;
+        };
+        if (rc != 0) {
+            loud += 1;
+            continue;
+        }
+        // clean status ⇒ the run never hit the failure, or recovered fully
+        try std.testing.expectEqualStrings(ref_out.items, out.items);
+    }
+    try std.testing.expect(loud > 0);
 }

@@ -1,0 +1,4 @@
+# corpus assertions
+row Difference -0.7683 0.2087
+row Difference -0.2087 0.7683
+row-count 2 Difference {any} {any}

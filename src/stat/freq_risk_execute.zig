@@ -14,11 +14,15 @@ const Builder = struct {
     d: *diag.Diagnostics,
     alpha: f64,
     sections: std.ArrayList(r.Section) = .empty,
+    binomial_analyses: std.ArrayList(r.BinomialAnalysis) = .empty,
     fn add(self: *Builder, title: []const u8, subtitle: []const u8, columns: []const []const u8, rows: []const r.Row, note: []const u8) diag.Error!void {
         try self.sections.append(self.a, .{ .title = title, .subtitle = subtitle, .columns = columns, .rows = try self.a.dupe(r.Row, rows), .note = note });
     }
+    fn last(self: *Builder) *r.Section {
+        return &self.sections.items[self.sections.items.len - 1];
+    }
     fn level(self: *Builder, label: []const u8) diag.Error![]const u8 {
-        return std.fmt.allocPrint(self.a, "{d}% {s}", .{ 100 * (1 - self.alpha), label });
+        return std.fmt.allocPrint(self.a, "{s}% {s}", .{ try r.confidence(self.a, self.alpha), label });
     }
     fn intervals(self: *Builder, title: []const u8, subtitle: []const u8, rows: []const r.Row) diag.Error!void {
         const columns = try self.a.alloc([]const u8, 2);
@@ -34,7 +38,7 @@ const Builder = struct {
         columns[3] = try self.level("Upper CL");
         try self.add(title, subtitle, columns, rows, note);
     }
-    fn inference(self: *Builder, req: p.Request, hypothesis: infer.Hypothesis, result: infer.Analysis, title: []const u8, estimate: ?f64, modified: ?f64) diag.Error!void {
+    fn inference(self: *Builder, req: p.Request, hypothesis: infer.Hypothesis, result: infer.Analysis, title: []const u8, estimate: ?f64, modified: ?f64, noninferiority: bool) diag.Error!void {
         var rows: std.ArrayList(r.Row) = .empty;
         try rows.append(self.a, .{ .label = if (req.family == .binomial) "Proportion" else if (req.family == .difference) "Risk Difference" else "Relative Risk", .values = .{ estimate, null, null, null, null } });
         if (modified) |v| try rows.append(self.a, .{ .label = "Modified Relative Risk", .values = .{ v, null, null, null, null } });
@@ -67,7 +71,41 @@ const Builder = struct {
             try rows.append(self.a, .{ .label = try std.fmt.allocPrint(self.a, "{d}% Lower Conf Limit", .{100 - 200 * self.alpha}), .values = .{ result.limits.lower, null, null, null, null } });
             try rows.append(self.a, .{ .label = try std.fmt.allocPrint(self.a, "{d}% Upper Conf Limit", .{100 - 200 * self.alpha}), .values = .{ result.limits.upper, null, null, null, null } });
         }
-        try self.add(title, subtitle, &.{"Value"}, rows.items, if (req.correct) "Continuity correction included." else "");
+        // Footnotes of SAS 9.4 M9 (24 steps). The test of H0: p = p0 names
+        // the limits it shares a table with; CL=WALD(CORRECT) alone corrects
+        // that test without a footnote; the Farrington-Manning analysis has
+        // no correction.
+        const limits_and_test = "The confidence limits and test include a continuity correction.";
+        const test_only = "The test includes a continuity correction.";
+        const note: []const u8 = if (!req.correct) "" else switch (req.family) {
+            .binomial => if (hypothesis != .equality) limits_and_test else if (req.correct_from_cl) "" else if (req.cls.len == 0) "The asymptotic confidence limits and test include a continuity correction." else "The asymptotic test includes a continuity correction.",
+            .difference => if (req.method == .fm) "" else if (hypothesis == .equality) test_only else limits_and_test,
+            else => "",
+        };
+        if (req.family == .binomial) return self.add(title, subtitle, &.{"Value"}, rows.items, note);
+        const stem = if (req.family == .difference) "Pdiff" else "Relrisk";
+        const late = req.family != .difference;
+        if (hypothesis != .equivalence) {
+            try self.add(title, subtitle, &.{"Value"}, rows.items, note);
+            self.last().object = try std.fmt.allocPrint(self.a, "{s}{s}", .{ stem, if (hypothesis == .equality) "Test" else if (noninferiority) "Noninf" else "Sup" });
+            self.last().late = late;
+            return;
+        }
+        // SAS 9.4 M9 reports an equivalence analysis as two tables: the
+        // estimate with its limits (PdiffEquiv, RelriskEquiv) and the two
+        // one-sided tests (PdiffEquivTest, RelriskEquivTest).
+        var analysis: std.ArrayList(r.Row) = .empty;
+        var tests: std.ArrayList(r.Row) = .empty;
+        for (rows.items) |row| {
+            const is_test = std.mem.indexOf(u8, row.label, "Margin Z") != null or std.mem.indexOf(u8, row.label, "Margin Pr") != null or std.mem.eql(u8, row.label, "Overall P-Value");
+            try (if (is_test) &tests else &analysis).append(self.a, row);
+        }
+        try self.add(title, subtitle, &.{"Value"}, analysis.items, if (note.len > 0) "The confidence limits include a continuity correction." else "");
+        self.last().object = try std.fmt.allocPrint(self.a, "{s}Equiv", .{stem});
+        self.last().late = late;
+        try self.add("Two One-Sided Tests (TOST)", "", &.{"Value"}, tests.items, if (note.len > 0) test_only else "");
+        self.last().object = try std.fmt.allocPrint(self.a, "{s}EquivTest", .{stem});
+        self.last().late = late;
     }
 };
 fn methodName(m: p.Method) []const u8 {
@@ -78,7 +116,7 @@ fn methodName(m: p.Method) []const u8 {
         .jeffreys => "Jeffreys",
         .lr => "Likelihood Ratio",
         .logit => "Logit",
-        .midp => "Exact Mid-p",
+        .midp => "Mid-p",
         .wald => "Wald",
         .wilson => "Wilson",
         .ha => "Hauck-Anderson",
@@ -89,8 +127,9 @@ fn methodName(m: p.Method) []const u8 {
     };
 }
 fn methodLabel(a: A, cl: p.CL, family: p.Family, correct: bool) ![]const u8 {
+    if (cl.method == .mn and family == .difference and !cl.bias) return "Miettinen-Nurminen-Mee";
     const name = if (cl.method == .ac) (if (family == .binomial) "Agresti-Coull" else "Agresti-Caffo") else if (cl.method == .mn and family != .difference) "Score" else methodName(cl.method);
-    return if (cl.correct or (correct and (cl.method == .wald or cl.method == .wilson or cl.method == .newcombe))) std.fmt.allocPrint(a, "{s} (Corrected)", .{name}) else if (cl.method == .mn and !cl.bias) std.fmt.allocPrint(a, "{s} (Uncorrected)", .{name}) else name;
+    return if (cl.correct or (correct and (cl.method == .wald or cl.method == .wilson or cl.method == .newcombe))) std.fmt.allocPrint(a, "{s} (Corrected)", .{name}) else name;
 }
 fn ciRow(label: []const u8, ci: k.Interval) r.Row {
     return .{ .label = label, .values = .{ ci.lower, ci.upper, null, null, null } };
@@ -149,10 +188,12 @@ fn hypotheses(b: *Builder, req: p.Request, table: ?k.Table2x2, sample: ?k.Binomi
         try names.append(b.a, "Equivalence Analysis");
     }
     for (hs.items, names.items) |h, name| {
+        var test_request = req;
+        if (h == .equality and req.method == .newcombe) test_request.method = .wald;
         const variance = req.variance orelse (if (req.family == .binomial and h == .equality) infer.Variance.null_value else .sample);
         const result = (switch (req.family) {
             .binomial => infer.binomial(sample.?, h, variance, b.alpha, req.correct),
-            .difference => infer.difference(table.?, if (req.column == 0) .first else .second, h, switch (req.method) {
+            .difference => infer.difference(table.?, if (req.column == 0) .first else .second, h, switch (test_request.method) {
                 .wald => .wald,
                 .ha => .hauck_anderson,
                 .fm => .farrington_manning,
@@ -169,7 +210,8 @@ fn hypotheses(b: *Builder, req: p.Request, table: ?k.Table2x2, sample: ?k.Binomi
         const point: ?f64 = if (sample) |s| s.proportion() else if (req.family == .difference) (try k.difference(table.?, if (req.column == 0) .first else .second, b.alpha, false)).estimate else (try k.ratio(table.?, if (req.column == 0) .first else .second, .relative_risk, b.alpha, .wald, true)).estimate;
         const modified: ?f64 = if (req.method == .waldmodified) (try k.ratio(table.?, if (req.column == 0) .first else .second, .relative_risk, b.alpha, .wald_modified, true)).estimate else null;
         const title = if (req.family == .binomial) try std.fmt.allocPrint(b.a, "{s} for the {s}", .{ name, family_name }) else try std.fmt.allocPrint(b.a, "{s} for the {s} (Column {d})", .{ name, family_name, req.column + 1 });
-        try b.inference(req, h, result, title, point, modified);
+        try b.inference(test_request, h, result, title, point, modified, std.mem.startsWith(u8, name, "Noninferiority"));
+        if (req.family == .binomial) try b.binomial_analyses.append(b.a, .{ .name = name, .null_value = req.p, .variance = variance, .hypothesis = h, .result = result, .fallback = b.sections.items[b.sections.items.len - 1] });
     }
 }
 fn ratioMethod(m: p.Method) k.RatioMethod {
@@ -181,24 +223,91 @@ fn ratioMethod(m: p.Method) k.RatioMethod {
         else => unreachable,
     };
 }
+fn validProportion(value: f64) bool {
+    return value > 0 and value < 1;
+}
+
+fn filterBinomialTests(a: A, d: *diag.Diagnostics, request: *p.Request) !void {
+    const m = request.margin orelse [2]f64{ 0.2, 0.2 };
+    const ni = request.p - m[0];
+    const sup = request.p + m[0];
+    const lower = if (request.paired_margin) sup else ni;
+    const upper = request.p + m[1];
+    const bad_ni = request.noninf and !validProportion(ni);
+    const bad_sup = request.sup and !validProportion(sup);
+    const bad_eq = request.equiv and (!validProportion(lower) or !validProportion(upper));
+    if (!bad_ni and !bad_sup and !bad_eq) return;
+    try d.recoverableErr(0, "For binomial noninferiority, superiority, and equivalence tests, the limits determined by the MARGIN and null P values must be between 0 and 1.", .{});
+    const format = @import("../format.zig");
+    if (bad_ni) {
+        try d.recoverableErr(0, "The binomial noninferiority limit is {s}. A noninferiority test cannot be computed.", .{try format.bestNumW(a, ni, 12)});
+        request.noninf = false;
+    }
+    if (bad_sup) {
+        try d.recoverableErr(0, "The binomial superiority limit is {s}. A superiority test cannot be computed.", .{try format.bestNumW(a, sup, 12)});
+        request.sup = false;
+    }
+    if (bad_eq) {
+        try d.recoverableErr(0, "The binomial equivalence limits are {s} and {s}. An equivalence test cannot be computed.", .{ try format.bestNumW(a, lower, 12), try format.bestNumW(a, upper, 12) });
+        request.equiv = false;
+    }
+}
+
 pub fn execute(a: A, d: *diag.Diagnostics, table: Table, options: p.Options, alpha: f64) diag.Error!r.Report {
+    var resolved = options;
+    return executeResolved(a, d, table, &resolved, alpha);
+}
+
+/// Index of the BINOMIAL event level among the displayed levels, null when
+/// LEVEL= names no level of the table.
+pub fn binomialLevel(labels: []const []const u8, level: p.Level) ?usize {
+    switch (level) {
+        .number => |n| return if (n >= 1 and n <= labels.len) n - 1 else null,
+        .value => |v| {
+            // M9 matches the argument in the width of the longest displayed level.
+            var width: usize = 0;
+            for (labels) |label| width = @max(width, label.len);
+            const key = std.mem.trimEnd(u8, v[0..@min(v.len, width)], " ");
+            for (labels, 0..) |label, i| if (std.mem.eql(u8, key, std.mem.trimEnd(u8, label, " "))) return i;
+            return null;
+        },
+    }
+}
+/// Confidence limits of a binomial proportion by one CL= method.
+pub fn binomialInterval(a: A, d: *diag.Diagnostics, s: k.Binomial, cl: p.CL, correct: bool, alpha: f64) diag.Error!k.Interval {
+    var b = Builder{ .a = a, .d = d, .alpha = alpha };
+    return binLimits(&b, s, cl, correct);
+}
+/// The one-way caller shares the resolved event and valid tests with EXACT.
+pub fn executeResolved(a: A, d: *diag.Diagnostics, table: Table, options: *p.Options, alpha: f64) diag.Error!r.Report {
     if (!options.any()) return .{};
     var b = Builder{ .a = a, .d = d, .alpha = alpha };
+    var risk_columns: [2]?r.RiskColumn = @splat(null);
+    var binomial: ?r.Binomial = null;
     var total: f64 = 0;
     for (table.counts) |v| total += v;
     if (table.one_way) {
-        if (options.binomial) |req| {
+        if (options.binomial) |*req| {
             const index: usize = switch (req.level) {
-                .number => |n| if (n > table.row_labels.len) return d.fail(error.ExecError, 0, "PROC FREQ: binomial LEVEL is outside the table", .{}) else n - 1,
-                .value => |v| blk: {
-                    for (table.row_labels, 0..) |label, i| if (std.mem.eql(u8, v, label)) break :blk i;
-                    return d.fail(error.ExecError, 0, "PROC FREQ: binomial LEVEL value not found", .{});
+                .number => |n| if (n > table.row_labels.len) {
+                    try d.recoverableErr(0, "The BINOMIAL LEVEL= value is greater than the number of levels for variable {s}.", .{table.name});
+                    options.binomial = null;
+                    return .{};
+                } else n - 1,
+                .value => |v| binomialLevel(table.row_labels, req.level) orelse {
+                    var width: usize = 0;
+                    for (table.row_labels) |label| width = @max(width, label.len);
+                    try d.recoverableErr(0, "BINOMIAL LEVEL='{s}' is not found for variable {s}.", .{ v[0..@min(v.len, width)], table.name });
+                    options.binomial = null;
+                    return .{};
                 },
             };
             if (total <= 0) {
                 try d.report(.note, 0, "No statistics are computed for the table of {s} because it contains no observations with positive weights.", .{table.name});
                 return .{};
             }
+            req.level = .{ .number = index + 1 };
+            try filterBinomialTests(a, d, req);
             const s = k.Binomial{ .success = table.counts[index], .total = total };
             const estimate = try k.proportion(s, alpha, req.correct);
             const subtitle = try std.fmt.allocPrint(a, "{s} = {s}", .{ table.name, table.row_labels[index] });
@@ -206,11 +315,15 @@ pub fn execute(a: A, d: *diag.Diagnostics, table: Table, options: p.Options, alp
             var rows: std.ArrayList(r.Row) = .empty;
             const cls = if (req.cls.len == 0) &[_]p.CL{.{ .method = .exact }} else req.cls;
             var integer_counts = true;
-            for (table.counts) |v| if (!integer(v)) {
-                integer_counts = false;
-            };
+            // Clopper-Pearson limits are beta quantiles and need no 32-bit
+            // range; SAS prints them for a total of 5000000009.
+            var whole_counts = true;
+            for (table.counts) |v| {
+                if (!integer(v)) integer_counts = false;
+                if (!(std.math.isFinite(v) and v >= 0 and v <= 9007199254740992 and v == @floor(v))) whole_counts = false;
+            }
             for (cls) |cl| {
-                if (cl.method == .exact and !integer_counts) continue;
+                if (cl.method == .exact and !whole_counts) continue;
                 if (cl.method == .blaker and !integer_counts) {
                     for (table.counts) |v| if (v > std.math.maxInt(u32)) return p.gap(d, 0, "Blaker limits for oversized counts");
                     try d.report(.note, 0, "Blaker confidence limits for the binomial proportion cannot be computed when there are noninteger frequencies.", .{});
@@ -219,11 +332,13 @@ pub fn execute(a: A, d: *diag.Diagnostics, table: Table, options: p.Options, alp
                 try rows.append(a, ciRow(try methodLabel(a, cl, .binomial, req.correct), try binLimits(&b, s, cl, req.correct)));
             }
             if (rows.items.len > 0) try b.intervals("Confidence Limits for the Binomial Proportion", "", rows.items);
-            var test_req = req;
+            var test_req = req.*;
             for (req.cls) |cl| if (cl.method == .wald and cl.correct) {
+                test_req.correct_from_cl = !req.correct;
                 test_req.correct = true;
             };
             try hypotheses(&b, test_req, null, s);
+            binomial = .{ .event = subtitle, .estimate = estimate, .alpha = alpha, .explicit_limits = req.cls.len > 0, .limits = rows.items, .analyses = b.binomial_analyses.items };
         }
     } else if (table.row_labels.len == 2 and table.col_labels.len == 2 and table.counts.len == 4) {
         const t = k.Table2x2{ .cells = table.counts[0..4].* };
@@ -232,25 +347,45 @@ pub fn execute(a: A, d: *diag.Diagnostics, table: Table, options: p.Options, alp
         if (options.senspec) {
             const s = try k.sensitivity(t, alpha);
             try b.estimates("Sensitivity and Specificity", "", &.{ estRow("Sensitivity", s.sensitivity), estRow("Specificity", s.specificity), estRow("Positive Predictive Value", s.positive_predictive), estRow("Negative Predictive Value", s.negative_predictive) }, "");
+            b.last().object = "SenSpec";
         }
         if (options.difference) |req| {
-            if (!req.norisks) for (0..2) |col| {
-                const s = t.samples(if (col == 0) .first else .second);
-                const all = k.Binomial{ .success = s[0].success + s[1].success, .total = total };
-                const title = try std.fmt.allocPrint(a, "Column {d} Risk Estimates", .{col + 1});
-                try b.estimates(title, "", &.{ estRow("Row 1", try k.proportion(s[0], alpha, req.correct)), estRow("Row 2", try k.proportion(s[1], alpha, req.correct)), estRow("Total", try k.proportion(all, alpha, req.correct)), estRow("Difference", try k.difference(t, if (col == 0) .first else .second, alpha, req.correct)) }, "Difference is (Row 1 - Row 2)");
-                var exact_counts = true;
-                for (c) |v| if (!integer(v)) {
-                    exact_counts = false;
-                };
-                if (exact_counts) try b.intervals(try std.fmt.allocPrint(a, "Column {d} Exact Risk Confidence Limits", .{col + 1}), "", &.{ ciRow("Row 1", try k.binomialLimits(s[0], alpha, .clopper_pearson, false)), ciRow("Row 2", try k.binomialLimits(s[1], alpha, .clopper_pearson, false)), ciRow("Total", try k.binomialLimits(all, alpha, .clopper_pearson, false)) });
-            };
-            for (0..@as(usize, if (req.both_columns) 2 else 1)) |col_index| {
+            // SAS 9.4 M9 lists the confidence limits and tests of a column
+            // right after that column's risk estimates (ODS order
+            // RiskDiffCol1, PdiffCLs, PdiffTest, ..., RiskDiffCol2).
+            for (0..2) |col| {
+                if (!req.norisks) {
+                    const s = t.samples(if (col == 0) .first else .second);
+                    const all = k.Binomial{ .success = s[0].success + s[1].success, .total = total };
+                    const title = try std.fmt.allocPrint(a, "Column {d} Risk Estimates", .{col + 1});
+                    var column = r.RiskColumn{ .estimates = .{
+                        try k.proportion(s[0], alpha, req.correct), try k.proportion(s[1], alpha, req.correct),
+                        try k.proportion(all, alpha, req.correct),  try k.difference(t, if (col == 0) .first else .second, alpha, req.correct),
+                    } };
+                    try b.estimates(title, "", &.{ estRow("Row 1", column.estimates[0]), estRow("Row 2", column.estimates[1]), estRow("Total", column.estimates[2]), estRow("Difference", column.estimates[3]) }, "Difference is (Row 1 - Row 2)");
+                    var exact_counts = true;
+                    for (c) |v| if (!integer(v)) {
+                        exact_counts = false;
+                    };
+                    if (exact_counts) {
+                        for ([_]k.Binomial{ s[0], s[1], all }, &column.binomial_limits) |sample, *limit|
+                            limit.* = try k.binomialLimits(sample, alpha, .clopper_pearson, false);
+                        try b.intervals(try std.fmt.allocPrint(a, "Column {d} Exact Risk Confidence Limits", .{col + 1}), "", &.{ ciRow("Row 1", column.binomial_limits[0].?), ciRow("Row 2", column.binomial_limits[1].?), ciRow("Total", column.binomial_limits[2].?) });
+                    }
+                    // The estimates and their exact limits are one ODS object.
+                    b.last().object = if (col == 0) "RiskDiffCol1" else "RiskDiffCol2";
+                    risk_columns[col] = column;
+                }
+                if (!req.both_columns and req.column != col) continue;
                 var current = req;
-                if (req.both_columns) current.column = col_index;
+                current.column = col;
                 var rows: std.ArrayList(r.Row) = .empty;
                 for (current.cls) |cl| {
-                    if (cl.method == .exact) continue; // public EXACT adapter owns unconditional limits
+                    if (cl.method == .exact) {
+                        // The public EXACT adapter owns the unconditional limits.
+                        try rows.append(a, .{ .label = r.exact_row });
+                        continue;
+                    }
                     const method: k.DifferenceMethod = switch (cl.method) {
                         .wald => .wald,
                         .ac => .agresti_caffo,
@@ -264,8 +399,14 @@ pub fn execute(a: A, d: *diag.Diagnostics, table: Table, options: p.Options, alp
                 if (rows.items.len > 0) {
                     const point = try k.difference(t, if (current.column == 0) .first else .second, alpha, current.correct);
                     try b.intervals("Confidence Limits for the Risk Difference", try std.fmt.allocPrint(a, "Risk Difference = {d:.4}; Column {d} ({s} = {s})", .{ point.estimate.?, current.column + 1, table.column_name, table.col_labels[current.column] }), rows.items);
+                    b.last().object = "PdiffCLs";
                 }
+                const first_analysis = b.sections.items.len - @intFromBool(rows.items.len > 0);
                 try hypotheses(&b, current, t, null);
+                // COLUMN=BOTH repeats the tables for column 2.
+                if (req.both_columns and col == 1) for (b.sections.items[first_analysis..]) |*section| {
+                    section.again = true;
+                };
             }
         }
         const default_ratios = if (options.relative_risk) |req| (req.printall or (req.cls.len == 0 and !req.tests())) else false;
@@ -281,11 +422,18 @@ pub fn execute(a: A, d: *diag.Diagnostics, table: Table, options: p.Options, alp
             cols[1] = try b.level("Lower CL");
             cols[2] = try b.level("Upper CL");
             try b.add("Odds Ratio and Relative Risks", "", cols, &rows, "");
+            b.last().confidence_label = try b.level("Confidence Limits");
+            b.last().object = "RelativeRisks";
+            b.last().late = true;
         }
         for ([_]?p.Request{ options.odds_ratio, options.relative_risk }) |maybe| if (maybe) |req| {
             var rows: std.ArrayList(r.Row) = .empty;
             for (req.cls) |cl| {
-                if (cl.method == .exact) continue; // public EXACT adapter owns these limits
+                if (cl.method == .exact) {
+                    // The public EXACT adapter owns these limits.
+                    try rows.append(a, .{ .label = r.exact_row });
+                    continue;
+                }
                 const ci: k.Interval = if (cl.method == .midp) blk: {
                     var cells: [4]u32 = undefined;
                     for (c, 0..) |v, i| {
@@ -313,13 +461,17 @@ pub fn execute(a: A, d: *diag.Diagnostics, table: Table, options: p.Options, alp
                 };
                 const subtitle = if (req.family == .odds_ratio) "" else try std.fmt.allocPrint(a, "Column {d} ({s} = {s})", .{ req.column + 1, table.column_name, table.col_labels[req.column] });
                 try b.add("Risk Estimates", subtitle, &.{"Value"}, values.items, "");
+                b.last().late = true;
                 try b.intervals(if (req.family == .odds_ratio) "Confidence Limits for the Odds Ratio" else "Confidence Limits for the Relative Risk", subtitle, rows.items);
+                // The estimate and its limits are one ODS object.
+                b.last().object = if (req.family == .odds_ratio) "OddsRatioCLs" else "RelativeRiskCLs";
+                b.last().late = true;
             }
             if (req.family == .relative_risk) try hypotheses(&b, req, t, null);
         };
     }
     const sample_size: ?f64 = if (b.sections.items.len > 0) total else null;
-    return .{ .sections = try b.sections.toOwnedSlice(a), .sample_size = sample_size };
+    return .{ .sections = try b.sections.toOwnedSlice(a), .sample_size = sample_size, .risk_columns = risk_columns, .binomial = binomial };
 }
 
 test "FEAT-freq-risk public adapter corrected Wald test and fractional exact omission" {
@@ -363,10 +515,7 @@ test "FEAT-freq-risk public adapter selects formatted levels and columns" {
 }
 
 test "FEAT-freq-risk SAS remaining NI SUP methods and LR equality reporting" {
-    // SAS/STAT pp190-194,206-209. Independent command:
-    // /Users/thomas/sas/bin/sasrun /tmp/opensas-stat-batch2/FEAT-freq-risk/acceptance/tests-remaining.sas
-    // -f text -o /tmp/opensas-stat-batch2/FEAT-freq-risk/acceptance/tests-remaining.txt
-    // -l /tmp/opensas-stat-batch2/FEAT-freq-risk/acceptance/tests-remaining.log
+    // SAS/STAT pp190-194,206-209. SAS 9.4 reference:
     // SAS prints four decimals; half-last-digit tolerance remains .00005.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -431,4 +580,29 @@ test "FEAT-freq-risk public high alpha preserves SAS reversed confidence limits"
     };
     try std.testing.expectEqual(@as(usize, 2), found);
     try std.testing.expect(!d.hasErrors());
+}
+
+test "FREQ binomial keeps native table-width event and the valid margin tests" {
+    // M9 BINOMIAL LEVEL='cccX' selects the observed ccc on counts 3,7,9.
+    // P=.1 and MARGIN=.2 suppress NI and equivalence; superiority survives.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = diag.Diagnostics.init(a);
+    const table = Table{ .name = "x", .row_labels = &.{ "a", "bb", "ccc" }, .counts = &.{ 3, 7, 9 }, .one_way = true };
+    var opts = p.Options{ .binomial = .{ .family = .binomial, .level = .{ .value = "cccX" }, .p = 0.1, .margin = .{ 0.2, 0.2 }, .noninf = true, .sup = true, .equiv = true } };
+    const report = try executeResolved(a, &d, table, &opts, 0.05);
+    try std.testing.expectEqual(@as(usize, 3), opts.binomial.?.level.number);
+    try std.testing.expect(!opts.binomial.?.noninf and opts.binomial.?.sup and !opts.binomial.?.equiv);
+    try std.testing.expectEqualStrings("x = ccc", report.sections[0].subtitle);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.4737), report.sections[0].rows[0].values[0].?, 0.00005);
+    try std.testing.expectEqualStrings("Superiority Analysis for the Binomial Proportion", report.sections[report.sections.len - 1].title);
+    try std.testing.expectEqual(@as(usize, 3), d.count());
+    try std.testing.expectEqualStrings("The binomial noninferiority limit is -0.1. A noninferiority test cannot be computed.", d.list.items[1].message);
+
+    opts.binomial.?.level = .{ .value = "long-name" };
+    d = diag.Diagnostics.init(a);
+    const missing = try executeResolved(a, &d, table, &opts, 0.05);
+    try std.testing.expect(opts.binomial == null and missing.sections.len == 0);
+    try std.testing.expectEqualStrings("BINOMIAL LEVEL='lon' is not found for variable x.", d.list.items[0].message);
 }

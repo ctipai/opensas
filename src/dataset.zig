@@ -24,13 +24,27 @@ const VarType = @import("pdv.zig").VarType;
 /// defaulted so it's backward-compatible with the frozen M0.3 contract.
 pub const Column = struct { name: []const u8, type: VarType, format: ?[]const u8 = null, informat: ?[]const u8 = null, label: ?[]const u8 = null, len: ?usize = null };
 
+pub const SortedKey = struct { name: []const u8, desc: bool };
+
 pub const Dataset = struct {
     arena: std.mem.Allocator,
     name: []const u8,
     columns: std.ArrayList(Column),
     rows: std.ArrayList([]const Value),
     label: ?[]const u8 = null, // dataset label (PROC DATASETS MODIFY (LABEL=)) — BUG-datasetsstrip
+    /// Data set TYPE= attribute (STAT-DATASET-001, S154 pp.10880-10881), stored
+    /// uppercase; null = an ordinary data set (ATTRC TYPE and the CONTENTS
+    /// "Data Set Type" are blank). Set by the TYPE= output data set option or by
+    /// a procedure writing a special data set; a DATA step SET never copies it.
+    ds_type: ?[]const u8 = null,
     sortseq_linguistic: ?bool = null, // PROC SORT collation for later BY verification; null = unknown/use current system default
+    /// PROC SORT's record of how it left the member (CONTENTS OUT= SORTED,
+    /// SORTEDBY, NODUPKEY, NODUPREC): the BY variables in order, null when the
+    /// member was not written by PROC SORT. A DATA step copy never has it;
+    /// PROC APPEND clears it (SAS 9.4 runs).
+    sorted_by: ?[]const SortedKey = null,
+    sorted_nodupkey: bool = false,
+    sorted_noduprec: bool = false,
 
     pub fn init(arena: std.mem.Allocator, name: []const u8) Dataset {
         return .{ .arena = arena, .name = name, .columns = .empty, .rows = .empty };

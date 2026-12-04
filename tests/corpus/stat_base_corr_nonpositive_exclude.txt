@@ -1,0 +1,23 @@
+# corpus assertions
+# Listing re-pinned line by line from a SAS 9.4 run of this exact program
+# (STAT-CORRPRINT-001). Pair values SAS does not print are
+# pinned in src/stat/corr.zig "STAT-CORRPRINT-001 pair values ...".
+next The CORR Procedure
+next 2 Variables: x y
+next Weight Variable: w
+next Covariance Matrix, DF = 2
+next x y
+next x 6.666666667 -4.666666667
+next y -4.666666667 5.666666667
+next Simple Statistics
+next Variable N Mean Std Dev Sum Minimum Maximum
+next x 3 3.66667 2.58199 22.00000 1.00000 5.00000
+next y 3 4.33333 2.38048 26.00000 3.00000 6.00000
+next Pearson Correlation Coefficients, N = 3
+next Prob > |r| under H0: Rho=0
+next x y
+next x 1.00000 -0.75926
+next 0.4511
+next y -0.75926 1.00000
+next 0.4511
+end-listing

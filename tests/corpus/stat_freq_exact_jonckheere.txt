@@ -1,0 +1,7 @@
+# corpus assertions
+row One-sided Pr >= JT 0.1030
+row Point Pr = JT 0.0208
+row Two-sided Pr >= | JT - Mean | 0.2061
+row-count 1 One-sided Pr >= JT {any}
+row-count 1 Point Pr = JT {any}
+row-count 1 Two-sided Pr >= | JT - Mean | {any}

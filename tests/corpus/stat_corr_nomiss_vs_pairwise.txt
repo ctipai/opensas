@@ -1,0 +1,25 @@
+# corpus assertions
+# Listing re-pinned line by line from a SAS 9.4 run of this exact program
+# (STAT-CORRPRINT-001).
+stderr-count 0 WARNING:
+next The CORR Procedure
+next 2 Variables: x y
+next Simple Statistics
+next Variable N Mean Std Dev Median Minimum Maximum
+next x 4 4.00000 2.16025 4.50000 1.00000 6.00000
+next y 4 8.00000 4.32049 9.00000 2.00000 12.00000
+next Spearman Correlation Coefficients, N = 4
+next Prob > |r| under H0: Rho=0
+next x y
+next x 1.00000 1.00000
+next <.0001
+next y 1.00000 1.00000
+next <.0001
+next Kendall Tau b Correlation Coefficients, N = 4
+next Prob > |tau| under H0: Tau=0
+next x y
+next x 1.00000 1.00000
+next 0.0415
+next y 1.00000 1.00000
+next 0.0415
+end-listing

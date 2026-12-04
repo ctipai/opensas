@@ -4,6 +4,7 @@ const lex = @import("../lexer.zig");
 const diag = @import("../diag.zig");
 const infer = @import("freq_risk_inference.zig");
 pub const Family = enum { binomial, difference, relative_risk, odds_ratio };
+// Binomial CL methods are in SAS presentation order (Table 3.10).
 pub const Method = enum { ac, blaker, exact, jeffreys, lr, logit, midp, wald, wilson, ha, mn, newcombe, waldmodified, fm };
 pub const CL = struct { method: Method, correct: bool = false, bias: bool = true };
 pub const Level = union(enum) { number: usize, value: []const u8 };
@@ -25,10 +26,41 @@ pub const Request = struct {
     equiv: bool = false,
     margin: ?[2]f64 = null,
     paired_margin: bool = false,
+    /// Values as written. SAS keeps a lower and an upper MARGIN= slot: a single
+    /// value sets only the lower one and leaves an earlier upper value in
+    /// place. P=, MARGIN= and NULL= are validated on the FINAL specification,
+    /// once per table request (see Options.validate), never while parsing.
+    margin_lower: ?f64 = null,
+    margin_upper: ?f64 = null,
+    p_raw: ?f64 = null,
+    null_raw: ?f64 = null,
     variance: ?infer.Variance = null,
     method: Method = .wald,
+    /// The correction of the test comes from CL=WALD(CORRECT) alone.
+    correct_from_cl: bool = false,
     pub fn tests(self: Request) bool {
         return self.equal or self.noninf or self.sup or self.equiv;
+    }
+    fn marginTests(self: Request) bool {
+        return self.noninf or self.sup or self.equiv;
+    }
+    /// SAS notes once per step that the EQUAL test ignores MARGIN=.
+    pub fn equalIgnoresMargin(self: Request) bool {
+        return self.equal and self.margin_lower != null and self.marginTests();
+    }
+    /// Proportions from the values as written. BINOMIAL and RISKDIFF accept
+    /// percents: a value of 1 or more is divided by 100, and a MARGIN= pair is
+    /// divided as a pair when either value is 1 or more in magnitude
+    /// (SAS 9.4: margin=(.5,20) gives margins 0.005 and 0.2).
+    fn derive(self: *Request) void {
+        const percents = self.family == .binomial or self.family == .difference;
+        if (self.p_raw) |v| self.p = if (v >= 1) v / 100 else v;
+        if (self.null_raw) |v| self.null_value = if (self.family == .difference and @abs(v) >= 1) v / 100 else v;
+        const lo = self.margin_lower orelse return;
+        self.paired_margin = self.margin_upper != null;
+        const hi = self.margin_upper orelse lo;
+        const scale: f64 = if (percents and (@abs(lo) >= 1 or @abs(hi) >= 1)) 100 else 1;
+        self.margin = .{ lo / scale, hi / scale };
     }
 };
 pub const Options = struct {
@@ -37,6 +69,80 @@ pub const Options = struct {
     relative_risk: ?Request = null,
     odds_ratio: ?Request = null,
     senspec: bool = false,
+    /// The percent-conversion notes appear once per PROC FREQ step.
+    pub const Noted = struct { binomial_p: bool = false, binomial_margin: bool = false, difference_margin: bool = false, difference_null: bool = false };
+    /// Diagnose one table request the way SAS 9.4 does: every request is
+    /// checked, in the fixed order BINOMIAL, RISKDIFF, RELRISK whatever the
+    /// order written and whatever the table's dimension, and all errors are
+    /// reported before the step stops. Order and repetition are pinned on real
+    /// SAS in tests/corpus/stat_freq_margin_diagnostics_*.sas.
+    pub fn validate(self: Options, d: *diag.Diagnostics, noted: *Noted) !void {
+        const unused = "The {s} MARGIN= value is not used unless you request an EQUIVALENCE, NONINFERIORITY, or SUPERIORITY test.";
+        if (self.binomial) |b| {
+            if (b.p_raw) |v| {
+                if (!(v > 0 and v < 100)) {
+                    try d.report(.err, 0, "The BINOMIAL P= value must be between 0 and 100.", .{});
+                } else if (v >= 1 and !noted.binomial_p) {
+                    noted.binomial_p = true;
+                    try d.note(0, "The BINOMIAL P= value has been converted from a percent to a proportion.", .{});
+                }
+            }
+            try percentMargin(b, "BINOMIAL", d, &noted.binomial_margin);
+            if (b.margin_lower != null and !b.marginTests()) try d.note(0, unused, .{"BINOMIAL"});
+        }
+        if (self.difference) |rd| {
+            try percentMargin(rd, "RISKDIFF", d, &noted.difference_margin);
+            if (rd.equal) if (rd.null_raw) |v| {
+                if (@abs(v) >= 100) {
+                    try d.report(.err, 0, "The NULL= value for the RISKDIFF EQUAL test must be between -100 and 100.", .{});
+                } else if (@abs(v) >= 1 and !noted.difference_null) {
+                    noted.difference_null = true;
+                    try d.note(0, "The NULL= value for the RISKDIFF EQUAL test has been converted from a percent to a proportion.", .{});
+                }
+            };
+            if (rd.margin_lower != null and !rd.marginTests()) try d.note(0, unused, .{"RISKDIFF"});
+        }
+        if (self.relative_risk) |rr| {
+            if (rr.margin_lower) |lo| {
+                if (rr.margin_upper) |hi| {
+                    if (lo <= 0 or hi <= 0) {
+                        try d.report(.err, 0, "The RELRISK MARGIN= values must be positive.", .{});
+                    } else if (lo >= hi) try d.report(.err, 0, "The lower RELRISK MARGIN= value must be less than the upper value.", .{});
+                } else if (lo <= 0) {
+                    try d.report(.err, 0, "The RELRISK MARGIN= value must be a positive number.", .{});
+                } else {
+                    if (rr.noninf and lo > 1) try d.note(0, "The MARGIN= value for the RELRISK NONINF test is greater than 1.", .{});
+                    // SAS 9.4 writes this note for every single MARGIN= value
+                    // given with SUP, whichever side of 1 it lies on (probed
+                    // at 0.5, 0.8, 0.9, 1, 1.1, 1.2 and 1.25).
+                    if (rr.sup) try d.note(0, "The MARGIN= value for the RELRISK SUP test is less than 1.", .{});
+                    if (rr.equiv and lo >= 1) try d.report(.err, 0, "The MARGIN= value for the RELRISK EQUIV test must be less than 1 when an upper MARGIN= value is not specified.", .{});
+                }
+            }
+            if (rr.equal and rr.null_value <= 0) try d.report(.err, 0, "The NULL= value for the RELRISK EQUAL test must be a positive number.", .{});
+            if (rr.margin_lower != null and !rr.marginTests()) try d.note(0, unused, .{"RELRISK"});
+        }
+    }
+    fn percentMargin(req: Request, comptime family: []const u8, d: *diag.Diagnostics, noted: *bool) !void {
+        const lo = req.margin_lower orelse return;
+        var converted = false;
+        if (req.margin_upper) |hi| {
+            if (@abs(lo) >= 100 or @abs(hi) >= 100) {
+                try d.report(.err, 0, "The " ++ family ++ " MARGIN= values must be between -100 and 100.", .{});
+            } else if (lo >= hi) {
+                try d.report(.err, 0, "The lower " ++ family ++ " MARGIN= value must be less than the upper value.", .{});
+            } else converted = @abs(lo) >= 1 or @abs(hi) >= 1;
+        } else if (lo <= 0) {
+            try d.report(.err, 0, "The " ++ family ++ " MARGIN= value must be a positive number.", .{});
+        } else if (lo >= 100) {
+            try d.report(.err, 0, "The " ++ family ++ " MARGIN= value must be between 0 and 100.", .{});
+        } else converted = lo >= 1;
+        if (!converted or noted.*) return;
+        noted.* = true;
+        if (req.margin_upper != null) {
+            try d.note(0, "The " ++ family ++ " MARGIN= values have been converted from percents to proportions.", .{});
+        } else try d.note(0, "The " ++ family ++ " MARGIN= value has been converted from a percent to a proportion.", .{});
+    }
     pub fn any(self: Options) bool {
         return self.binomial != null or self.difference != null or self.relative_risk != null or self.odds_ratio != null or self.senspec;
     }
@@ -78,18 +184,64 @@ const Reader = struct {
         if (!std.math.isFinite(n)) return self.fail("risk option must be finite");
         return sign * n;
     }
-    fn methodName(self: *Reader, family: Family, test_method: bool) diag.Error!Method {
+    fn binomialLevel(self: *Reader) diag.Error!Level {
+        if (self.at(.string)) {
+            const token = self.t[self.i];
+            self.i += 1;
+            return .{ .value = if (token.empty_quoted_literal) "" else token.text };
+        }
+        const negative = self.at(.minus);
+        if (negative or self.at(.plus)) self.i += 1;
+        const digits = if (self.at(.number)) self.t[self.i].text else "";
+        if (digits.len == 0 or std.mem.findNone(u8, digits, "0123456789") != null) {
+            try self.d.numberedError("22-322", "Syntax error, expecting one of the following: a quoted string, an integer constant.");
+            try self.d.numberedError("76-322", "Syntax error, statement will be ignored.");
+            return error.ParseError;
+        }
+        self.i += 1;
+        // SAS reads the integer spelling into a double before converting it
+        // to a signed index; half a double ULP below 2^63 already overflows.
+        const value = std.fmt.parseFloat(f64, digits) catch std.math.inf(f64);
+        if (negative or value == 0) return self.d.fail(error.ParseError, 0, "The BINOMIAL LEVEL= value must be a positive integer.", .{});
+        if (value >= 0x1p63) {
+            try self.d.report(.err, 0, "Domain error.", .{});
+            return self.d.fail(error.ExecError, 0, "Termination due to Floating Point Exception", .{});
+        }
+        const index: u64 = @intFromFloat(value);
+        return .{ .number = std.math.cast(usize, index) orelse std.math.maxInt(usize) };
+    }
+
+    fn testMethod(self: *Reader, family: Family) diag.Error!Method {
+        const difference = family == .difference;
+        if (self.at(.name)) {
+            const t = self.t[self.i];
+            self.i += 1;
+            if (kw(t, "wald")) return .wald;
+            if (kw(t, "fm") or kw(t, "mn") or kw(t, "score")) return .fm;
+            if (difference) {
+                if (kw(t, "ha")) return .ha;
+                if (kw(t, "newcombe") or kw(t, "wilson")) return .newcombe;
+            } else {
+                if (kw(t, "log")) return .wald;
+                if (kw(t, "waldmodified")) return .waldmodified;
+                if (kw(t, "lr") or kw(t, "likelihoodratio")) return .lr;
+            }
+        }
+        try self.d.numberedError("22-322", if (difference)
+            "Syntax error, expecting one of the following: FM, HA, MN, NEWCOMBE, SCORE, WALD, WILSON."
+        else
+            "Syntax error, expecting one of the following: FM, LIKELIHOODRATIO, LOG, LR, MN, SCORE, WALD, WALDMODIFIED.");
+        try self.d.numberedError("76-322", "Syntax error, statement will be ignored.");
+        return error.ParseError;
+    }
+    fn confidenceMethod(self: *Reader, family: Family) diag.Error!Method {
         if (!self.at(.name)) return self.fail("expected risk method name");
         const t = self.t[self.i];
         self.i += 1;
         if ((kw(t, "agresticoull") or kw(t, "clopperpearson")) and family != .binomial) return self.fail("binomial method alias used for another family");
         if ((kw(t, "agresticaffo") or kw(t, "mn")) and family != .difference) return self.fail("risk difference method alias used for another family");
-        const m: Method = if (kw(t, "wald")) .wald else if (kw(t, "waldmodified")) .waldmodified else if (kw(t, "lr") or kw(t, "likelihoodratio")) .lr else if (kw(t, "exact") or kw(t, "clopperpearson")) .exact else if (kw(t, "midp")) .midp else if (kw(t, "ac") or kw(t, "agresticoull") or kw(t, "agresticaffo")) .ac else if (kw(t, "jeffreys")) .jeffreys else if (kw(t, "logit")) .logit else if (kw(t, "wilson")) .wilson else if (kw(t, "ha")) .ha else if (kw(t, "newcombe")) .newcombe else if (kw(t, "mn")) .mn else if (kw(t, "fm")) .fm else if (kw(t, "score")) (if (test_method) .fm else if (family == .binomial) .wilson else .mn) else if (kw(t, "blaker")) .blaker else return self.fail("invalid risk method");
-        const valid = if (test_method) switch (family) {
-            .difference => m == .wald or m == .ha or m == .fm or m == .newcombe,
-            .relative_risk => m == .wald or m == .waldmodified or m == .fm or m == .lr,
-            else => false,
-        } else switch (family) {
+        const m: Method = if (kw(t, "wald")) .wald else if (kw(t, "waldmodified")) .waldmodified else if (kw(t, "lr") or kw(t, "likelihoodratio")) .lr else if (kw(t, "exact") or kw(t, "clopperpearson")) .exact else if (kw(t, "midp")) .midp else if (kw(t, "ac") or kw(t, "agresticoull") or kw(t, "agresticaffo")) .ac else if (kw(t, "jeffreys")) .jeffreys else if (kw(t, "logit")) .logit else if (kw(t, "wilson")) .wilson else if (kw(t, "ha")) .ha else if (kw(t, "newcombe")) .newcombe else if (kw(t, "mn")) .mn else if (kw(t, "fm")) .fm else if (kw(t, "score")) (if (family == .binomial) .wilson else .mn) else if (kw(t, "blaker")) .blaker else return self.fail("invalid risk method");
+        const valid = switch (family) {
             .binomial => m == .wald or m == .exact or m == .blaker or m == .ac or m == .jeffreys or m == .lr or m == .logit or m == .midp or m == .wilson,
             .difference => m == .wald or m == .exact or m == .ac or m == .ha or m == .mn or m == .newcombe,
             .relative_risk => m == .wald or m == .waldmodified or m == .exact or m == .mn or m == .lr,
@@ -100,14 +252,27 @@ const Reader = struct {
         // table construction; preserve the typed request here.
         return m;
     }
-    fn confidence(self: *Reader, req: *Request) diag.Error!void {
-        try self.expect(.eq);
-        const list = self.at(.lparen);
+    fn confidence(self: *Reader, req: *Request, explicit_cl: bool) diag.Error!void {
+        if (explicit_cl) try self.expect(.eq);
+        const list = explicit_cl and self.at(.lparen);
         if (list) self.i += 1;
         var cls: std.ArrayList(CL) = .empty;
         try cls.appendSlice(self.a, req.cls);
         while (true) {
-            var cl = CL{ .method = try self.methodName(req.family, false) };
+            // BINOMIAL(CL=ALL): Agresti-Coull, Clopper-Pearson, Jeffreys, Wald
+            // and Wilson limits (SAS 9.4 M9 listing).
+            if (req.family == .binomial and self.is("all")) {
+                self.i += 1;
+                for ([_]Method{ .ac, .exact, .jeffreys, .wald, .wilson }) |method| {
+                    var pos: usize = 0;
+                    while (pos < cls.items.len and @intFromEnum(cls.items[pos].method) < @intFromEnum(method)) pos += 1;
+                    if (pos == cls.items.len or cls.items[pos].method != method) try cls.insert(self.a, pos, .{ .method = method });
+                }
+                if (!list or self.at(.rparen)) break;
+                if (self.at(.comma)) self.i += 1;
+                continue;
+            }
+            var cl = CL{ .method = try self.confidenceMethod(req.family) };
             if (self.at(.lparen)) {
                 self.i += 1;
                 if (req.family == .difference and cl.method == .mn and self.is("mee")) {
@@ -126,7 +291,15 @@ const Reader = struct {
                 }
                 try self.expect(.rparen);
             }
-            try cls.append(self.a, cl);
+            if (req.family == .binomial) {
+                var pos: usize = 0;
+                while (pos < cls.items.len and @intFromEnum(cls.items[pos].method) < @intFromEnum(cl.method)) pos += 1;
+                if (pos < cls.items.len and cls.items[pos].method == cl.method) {
+                    // Repeated aliases request a single interval. A correction
+                    // requested in any occurrence applies to that interval.
+                    cls.items[pos].correct = cls.items[pos].correct or cl.correct;
+                } else try cls.insert(self.a, pos, cl);
+            } else try cls.append(self.a, cl);
             if (!list or self.at(.rparen)) break;
             if (self.at(.comma)) self.i += 1;
         }
@@ -140,7 +313,7 @@ const Reader = struct {
             const token = self.t[self.i];
             self.i += 1;
             if (kw(token, "cl")) {
-                try self.confidence(req);
+                try self.confidence(req, true);
                 continue;
             }
             if (kw(token, "common") and req.family == .difference) {
@@ -180,22 +353,24 @@ const Reader = struct {
                     if (!self.is("null")) return self.fail("EQUAL accepts NULL=");
                     self.i += 1;
                     try self.expect(.eq);
-                    req.null_value = try self.number();
-                    if (req.family == .difference) req.null_value = proportionValue(req.null_value);
+                    const null_value = try self.number();
+                    // Beyond +-100 SAS rejects the value while parsing.
+                    if (req.family == .difference and @abs(null_value) > 100) return self.d.fail(error.ParseError, 0, "The parameter value {d} is not within the required range of -100 and 100.", .{null_value});
+                    req.null_raw = null_value;
                     try self.expect(.rparen);
                 }
                 continue;
             }
+            // Example 3.4 also writes the individual binomial interval methods
+            // directly, interspersed with the other BINOMIAL options.
+            if (req.family == .binomial and !self.at(.eq)) {
+                self.i -= 1;
+                try self.confidence(req, false);
+                continue;
+            }
             try self.expect(.eq);
             if (kw(token, "level") and req.family == .binomial) {
-                if (self.at(.string)) {
-                    req.level = .{ .value = self.t[self.i].text };
-                    self.i += 1;
-                } else {
-                    const v = try self.number();
-                    if (v < 1 or v != @floor(v) or v > 1e9) return self.fail("LEVEL must be a positive integer or formatted value");
-                    req.level = .{ .number = @intFromFloat(v) };
-                }
+                req.level = try self.binomialLevel();
             } else if (kw(token, "column") and req.family != .binomial) {
                 if (req.family == .difference and self.is("both")) {
                     req.both_columns = true;
@@ -207,40 +382,31 @@ const Reader = struct {
                     req.both_columns = false;
                 }
             } else if (kw(token, "p") and req.family == .binomial) {
-                req.p = proportionValue(try self.number());
-                if (!(req.p > 0 and req.p < 1)) return self.fail("P must be between 0 and 1 (or percent)");
+                req.p_raw = try self.number();
             } else if (kw(token, "var") and req.family != .relative_risk) {
                 if (self.is("null")) req.variance = .null_value else if (self.is("sample")) req.variance = .sample else return self.fail("VAR must be NULL or SAMPLE");
                 self.i += 1;
             } else if (kw(token, "method") and req.family != .binomial) {
-                req.method = try self.methodName(req.family, true);
+                req.method = try self.testMethod(req.family);
             } else if (kw(token, "margin")) {
-                req.paired_margin = self.at(.lparen);
-                if (req.paired_margin) self.i += 1;
-                var lo = try self.number();
-                var hi = lo;
-                if (req.paired_margin) {
-                    if (self.at(.comma)) self.i += 1;
-                    hi = try self.number();
-                    try self.expect(.rparen);
+                // MARGIN=value, MARGIN=(value), MARGIN=(lower, upper) and
+                // MARGIN=lower, upper are all SAS 9.4 spellings.
+                const grouped = self.at(.lparen);
+                if (grouped) self.i += 1;
+                req.margin_lower = try self.number();
+                if (self.at(.comma)) {
+                    self.i += 1;
+                    req.margin_upper = try self.number();
+                } else if (grouped and !self.at(.rparen)) {
+                    try self.d.numberedError("78-322", "Expecting a ','.");
+                    return error.ParseError;
                 }
-                if (req.family != .relative_risk) {
-                    lo = proportionValue(lo);
-                    hi = proportionValue(hi);
-                }
-                if ((!req.paired_margin and lo <= 0) or (req.paired_margin and lo >= hi)) return self.fail("invalid risk test margins");
-                req.margin = .{ lo, hi };
+                if (grouped) try self.expect(.rparen);
             } else return self.fail("unknown risk suboption");
         }
         self.i += 1;
-        if (req.equal and ((req.family == .relative_risk and req.null_value <= 0) or (req.family == .difference and @abs(req.null_value) >= 1))) return self.fail("invalid equality null value");
-        if (req.equal and req.method == .newcombe) return self.fail("Newcombe is not an equality test");
-        if (req.paired_margin and (req.noninf or req.sup)) return self.fail("NI/SUP require a single margin");
     }
 };
-fn proportionValue(x: f64) f64 {
-    return if (@abs(x) >= 1) x / 100 else x;
-}
 pub fn consumeTableOption(a: std.mem.Allocator, tokens: []const lex.Token, index: *usize, opts: *Options, d: *diag.Diagnostics) diag.Error!bool {
     if (index.* >= tokens.len) return false;
     const t = tokens[index.*];
@@ -259,6 +425,7 @@ pub fn consumeTableOption(a: std.mem.Allocator, tokens: []const lex.Token, index
     var req = previous orelse Request{ .family = family, .null_value = if (family == .relative_risk) 1 else 0 };
     var r = Reader{ .a = a, .t = tokens, .i = index.* + 1, .d = d };
     if (r.at(.lparen)) try r.options(&req);
+    req.derive();
     switch (family) {
         .binomial => opts.binomial = req,
         .difference => opts.difference = req,
@@ -281,7 +448,7 @@ test "FEAT-freq-risk parser aliases percent nulls and method controls" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.01), opts.binomial.?.p, 1e-15);
     try std.testing.expectEqualStrings("Event", opts.binomial.?.level.value);
     try std.testing.expectEqual(@as(f64, -0.2), opts.binomial.?.margin.?[0]);
-    try std.testing.expect(opts.binomial.?.cls[1].correct);
+    try std.testing.expect(opts.binomial.?.cls[2].correct);
     try std.testing.expectEqual(@as(usize, 1), opts.difference.?.column);
     try std.testing.expectEqual(@as(f64, 0.1), opts.difference.?.null_value);
     try std.testing.expect(!opts.difference.?.cls[0].bias);
@@ -289,11 +456,48 @@ test "FEAT-freq-risk parser aliases percent nulls and method controls" {
     try std.testing.expect(opts.relative_risk.?.printall and opts.senspec);
     try std.testing.expect(!opts.odds_ratio.?.cls[0].bias);
 }
+test "PROC FREQ Example 3.4 bare binomial intervals and test options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = diag.Diagnostics.init(a);
+    const tokens = try lex.tokenize(a, "binomial(ac wilson exact) alpha=.1; binomial(equiv p=.28 margin=.1);", &d);
+    var opts = Options{};
+    var i: usize = 0;
+    try std.testing.expect(try consumeTableOption(a, tokens, &i, &opts, &d));
+    try std.testing.expect(kw(tokens[i], "alpha"));
+    const cls = opts.binomial.?.cls;
+    try std.testing.expectEqual(@as(usize, 3), cls.len);
+    try std.testing.expectEqual(Method.ac, cls[0].method);
+    try std.testing.expectEqual(Method.exact, cls[1].method);
+    try std.testing.expectEqual(Method.wilson, cls[2].method);
+    i += 4;
+    opts = .{};
+    try std.testing.expect(try consumeTableOption(a, tokens, &i, &opts, &d));
+    try std.testing.expect(opts.binomial.?.equiv);
+    try std.testing.expectEqual(@as(f64, 0.28), opts.binomial.?.p);
+    try std.testing.expectEqual([2]f64{ 0.1, 0.1 }, opts.binomial.?.margin.?);
+}
+test "PROC FREQ repeated binomial CL aliases keep the corrected interval" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = diag.Diagnostics.init(a);
+    const tokens = try lex.tokenize(a, "binomial(wilson cl=(wald(correct) ac wald score(correct) score))", &d);
+    var opts = Options{};
+    var i: usize = 0;
+    try std.testing.expect(try consumeTableOption(a, tokens, &i, &opts, &d));
+    const cls = opts.binomial.?.cls;
+    try std.testing.expectEqual(@as(usize, 3), cls.len);
+    try std.testing.expectEqual(CL{ .method = .ac }, cls[0]);
+    try std.testing.expectEqual(CL{ .method = .wald, .correct = true }, cls[1]);
+    try std.testing.expectEqual(CL{ .method = .wilson, .correct = true }, cls[2]);
+}
 test "FEAT-freq-risk parser captures invalid requests versus pending dependencies" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_][]const u8{ "bin(level=0)", "bin(p=0)", "riskdiff(column=3)", "riskdiff(method=typo)", "or(cl=agresticoull)", "relrisk(cl=wald(correct))", "riskdiff(cl=mn(correct=mee))", "relrisk(cl=score(mee))" }) |source| {
+    for ([_][]const u8{ "bin(ac(correct))", "bin(ha)", "bin(unknown)", "bin(level=0)", "bin(equiv margin=(-.1 .1))", "riskdiff(equal(null=150))", "riskdiff(column=3)", "riskdiff(method=typo)", "or(cl=agresticoull)", "relrisk(cl=wald(correct))", "riskdiff(cl=mn(correct=mee))", "relrisk(cl=score(mee))" }) |source| {
         var d = diag.Diagnostics.init(a);
         const t = try lex.tokenize(a, source, &d);
         var i: usize = 0;

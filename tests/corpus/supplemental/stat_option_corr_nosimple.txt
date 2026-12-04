@@ -1,0 +1,15 @@
+# corpus assertions
+# Listing re-pinned line by line from a SAS 9.4 run of this exact program
+# (STAT-CORRPRINT-001).
+next The CORR Procedure
+next 1 With Variables: y
+next 1 Variables: x
+next Weight Variable: w
+next Pearson Correlation Coefficients
+next Prob > |r| under H0: Rho=0
+next Number of Observations
+next x
+next y 0.86619
+next 0.3331
+next 3
+end-listing

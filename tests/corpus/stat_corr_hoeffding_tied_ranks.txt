@@ -1,0 +1,18 @@
+# corpus assertions
+# Listing re-pinned line by line from a SAS 9.4 run of this exact program
+# (STAT-CORRPRINT-001).
+stderr-count 0 WARNING:
+next The CORR Procedure
+next 2 Variables: x y
+next Simple Statistics
+next Variable N Mean Std Dev Median Minimum Maximum
+next x 9 4.44444 2.78887 4.00000 1.00000 9.00000
+next y 9 4.00000 2.44949 4.00000 1.00000 8.00000
+next Hoeffding Dependence Coefficients, N = 9
+next Prob > D under H0: D=0
+next x y
+next x 0.91791 0.20461
+next <.0001 0.0128
+next y 0.20461 0.88343
+next 0.0128 <.0001
+end-listing
