@@ -4020,15 +4020,23 @@ pub const Executor = struct {
                                 return error.ExecError;
                             },
                         };
-                        const buf = try self.arena.alloc(u8, n);
-                        const got = r.readSliceShort(buf) catch {
-                            self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
-                            return error.ExecError;
-                        };
-                        if (got == 0) break;
-                        if (got < n)
-                            return failGap(self.diags, "INFILE {s}: a last record of {d} bytes, shorter than LRECL={d}, is not supported with RECFM=F", .{ inf.path, got, n });
-                        try list.append(self.arena, buf);
+                        // Allocate by what the file holds, never by LRECL=:
+                        // read the record in pieces of at most 64 KiB.
+                        var rec: std.ArrayList(u8) = .empty;
+                        while (rec.items.len < n) {
+                            const want = @min(n - rec.items.len, 64 * 1024);
+                            try rec.ensureUnusedCapacity(self.arena, want);
+                            const got = r.readSliceShort(rec.unusedCapacitySlice()[0..want]) catch {
+                                self.diags.report(.err, 0, "I/O error reading INFILE file, {s}", .{inf.path}) catch {};
+                                return error.ExecError;
+                            };
+                            rec.items.len += got;
+                            if (got < want) break;
+                        }
+                        if (rec.items.len == 0) break;
+                        if (rec.items.len < n)
+                            return failGap(self.diags, "INFILE {s}: a last record of {d} bytes, shorter than LRECL={d}, is not supported with RECFM=F", .{ inf.path, rec.items.len, n });
+                        try list.append(self.arena, rec.items);
                     }
                 }
                 // Buffer slices are transient → dupe each record into the arena.
@@ -13256,6 +13264,17 @@ test "INFILE RECFM=F LRECL=n: records of n bytes as they are, line ends included
     try Io.Dir.cwd().writeFile(io_, .{ .sub_path = empty, .data = "" });
     try t.expectEqual(@as(usize, 0), (try x.readInfileLines(.{ .path = empty, .recfm_f = true, .lrecl = std.math.maxInt(usize) >> 1 })).len);
     try t.expect(!f.diags.hasErrors());
+    // the largest LRECL= on a small file allocates by the file, not by
+    // LRECL=: one short record, a gap
+    diag.resetGap();
+    try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = @import("parser.zig").max_lrecl }));
+    try t.expect(diag.gapHit());
+    diag.resetGap();
+    // a length no allocator can give, on the same file: still the gap, so
+    // nothing was allocated by it
+    try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = std.math.maxInt(usize) >> 1 }));
+    try t.expect(diag.gapHit());
+    diag.resetGap();
     // 18 bytes in records of 4 end with a short one: a gap (rc 2), no record
     diag.resetGap();
     try t.expectError(error.ExecError, x.readInfileLines(.{ .path = path, .recfm_f = true, .lrecl = 4 }));

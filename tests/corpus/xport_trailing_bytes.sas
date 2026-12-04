@@ -1,10 +1,9 @@
 /* D-037: each file here (made-up data) is a valid member with bytes added
    after it, as a text-mode transfer adds them: a LF or a CR LF after a
    text-only member, a LF after a member of 1-byte text records, and a LF
-   after a member with a numeric column. Each reads the rows the reader
-   before D-037 read: line ends after a text-only member's last 80-byte
-   record are left out (never 81 records with the LF as the last), and a
-   member with a numeric column is read as before. NOSYNTAXCHECK keeps every
+   after a member with a numeric column. Each reads exactly the rows the
+   reader before D-037 read: its padding record ends it before the added
+   bytes (never 81 records with the LF as the last). NOSYNTAXCHECK keeps every
    step running if one fails, so each file is checked on its own.
    expect-rc: 0 */
 options nosyntaxcheck;

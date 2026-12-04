@@ -1,7 +1,8 @@
 /* D-037: a whole extra block of 80 blanks after a member's data. A member
    with a numeric column ends at its first all-blank record, so its 2
-   records read as 2. A text-only member of 2 records of 10 bytes drops its
-   closing all-blank records, so it reads 2 as well. Made-up data.
+   records read as 2. A text-only member of 2 records of 10 bytes holds no
+   record with a value after a blank one, so it also ends at its first
+   all-blank record, as before D-037: 2. Made-up data.
    expect-rc: 0 */
 libname n xport "tests/corpus/includes/xpt_num_b160.xpt";
 libname t xport "tests/corpus/includes/xpt_text_b80.xpt";
