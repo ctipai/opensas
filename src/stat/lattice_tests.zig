@@ -540,6 +540,35 @@ test "STAT-LATTICE-002 simple 3x3 lattice of groups 2 and 4 (SAS 15.4 reference 
     for ([_]f64{ 1.6894, 1.8315, 1.9191, 1.7023, 0.8156, 1.6821, 1.6314, 1.2986, 1.5000 }, r.means) |want, got| try approx(want, got, 0.00005);
 }
 
+test "STAT-LATTICE-002 every analysis path gives the flags with a default their value, never undefined bytes" {
+    // `unverified` and `partial` were left undefined on the square and
+    // partially balanced paths: Debug fills undefined with 0xAA, which reads
+    // as false, and a ReleaseFast build read stack bytes as true (the
+    // rectangular gap on the 3x3 plan of groups 2 and 4). The raw byte must
+    // be 0 or 1 here, whatever the build.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var part: [18][4]f64 = undefined;
+    var n: usize = 0;
+    for (pigs) |p| if (p[0] == 2 or p[0] == 4) {
+        part[n] = p;
+        if (p[0] == 4) part[n][0] = 1;
+        n += 1;
+    };
+    const plans = [_][]const [4]f64{ &pigs, &part };
+    for (plans, [_]bool{ false, true }) |rows, partial| {
+        const d = try lattice.design(a, try column(a, 0, rows), try column(a, 1, rows), try column(a, 2, rows));
+        const y = try a.alloc(f64, rows.len);
+        for (rows, y) |p, *v| v.* = p[3];
+        const r = try lattice.analyze(a, d, y);
+        for ([_]*const bool{ &r.unverified, &r.partial }) |f| try expect(@as(*const u8, @ptrCast(f)).* <= 1);
+        try expect(!r.unverified);
+        try expectEqual(partial, r.partial);
+        if (!partial) try expect(r.var_diff == 0 and r.var_avg == 0);
+    }
+}
+
 test "STAT-LATTICE-002 simple rectangular lattice without recovery (SAS 15.4 reference run)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
