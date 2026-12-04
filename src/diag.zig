@@ -260,6 +260,22 @@ pub const Diagnostics = struct {
         }
         return buf.items;
     }
+
+    /// `render`'s lines printed straight to stderr, with no allocation: the
+    /// out-of-memory stop (main.zig) prints the log it has when memory is gone.
+    pub fn dump(self: *const Diagnostics) void {
+        for (self.list.items) |d| {
+            if (d.plain) {
+                std.debug.print("{s}\n", .{d.message});
+            } else if (d.line == 0) {
+                std.debug.print("{s}: {s}\n", .{ d.severity.tag(), d.message });
+            } else if (d.expanded) {
+                std.debug.print("{s}(expanded L{d}): {s}\n", .{ d.severity.tag(), d.line, d.message });
+            } else {
+                std.debug.print("{s}(L{d}): {s}\n", .{ d.severity.tag(), d.line, d.message });
+            }
+        }
+    }
 };
 
 // ── exit-code contract (D-009 / FLY-exitcodes) ───────────────────────────────

@@ -1,0 +1,6 @@
+i=1 pos=23 len=3 g=11
+i=2 pos=43 len=3 g=22
+i=3 pos=63 len=3 g=33
+i=4 pos=83 len=3 g=44
+i=5 pos=103 len=3 g=55
+i=6 pos=123 len=3 g=66
