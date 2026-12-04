@@ -17,6 +17,8 @@ Variables      2
 2  x         Num     8
 id=a01 x=1.5
 id=a02 x=.
+empty memlist: alpha=0 beta=0
+before: keep.alpha=0 keep.beta=0
 into keep: work.alpha=0 work.beta=0
 id=a01 name= 
 id=a02 name= 

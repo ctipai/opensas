@@ -2,3 +2,4 @@
 words pair=0
 stderr-count 1 ERROR: %XPT2LOC inside a statement is not supported
 stderr-count 1 ERROR: %XPT2LOC through CALL EXECUTE is not supported
+stderr-count 3 ERROR: %XPT2LOC inside a macro statement is not supported

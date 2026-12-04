@@ -315,6 +315,9 @@ const State = struct {
     /// single quote does NOT mask `&` in the macro language, only in SAS
     /// statements.
     sq_masks_triggers: bool = true,
+    /// How many macro statements' text (`%let`, `%put`, a `%if` condition,
+    /// ...) is being resolved: resolveText's callers. %XPT2LOC there is a gap.
+    stmt_text_depth: usize = 0,
     /// A Session is a real user-facing run; the free `expand` is the CLI setup
     /// pass (junk diags) or a unit test. %PUT writes a plain log line straight
     /// to stderr only in a real run (GAP-macroputnote); everywhere else it
@@ -3056,6 +3059,14 @@ fn handleXpt2loc(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
         try st.diags.macroErr(0, "%XPT2LOC inside a statement is not supported", .{});
         return end;
     }
+    // Inside a macro statement (`%let x=%xpt2loc(...)`, `%put`, a `%if`
+    // condition) SAS would put the macro's generated DATA steps into that
+    // statement's text; this call generates none, so it is a gap (D-038).
+    if (st.stmt_text_depth > 0) {
+        diag.markGap();
+        try st.diags.macroErr(0, "%XPT2LOC inside a macro statement is not supported", .{});
+        return end;
+    }
     // Run the text before the call first, as at a step boundary.
     if (out.items.len > 0) {
         try traceGenerated(st, out);
@@ -5100,6 +5111,8 @@ fn resolveText(st: *State, text: []const u8) Error![]const u8 {
     const saved_mask = st.sq_masks_triggers;
     st.sq_masks_triggers = false;
     defer st.sq_masks_triggers = saved_mask;
+    st.stmt_text_depth += 1;
+    defer st.stmt_text_depth -= 1;
     try process(st, text, &tmp);
     return st.a.dupe(u8, tmp.items);
 }

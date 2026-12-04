@@ -659,18 +659,27 @@ header or function comment), with its guard and its check.
          exactly as before (D-037).
          `%xpt2loc(libref=work, memlist=_all_, filespec=)` does what SAS's
          published source of the macro does (Usage Note 46944, "New SAS
-         transport format and tools available", attachments xpt2loc.sas and
-         xptcommn.sas): "%macro xpt2loc(libref=work,memlist=_all_,
+         transport format and tools available": xpt2loc.sas as attachment 9,
+         fusion_46944_9_xpt2loc.sas.txt, and xptcommn.sas as attachment 10,
+         fusion_46944_10_xptcommn.sas.txt, the version with OTHER='N' in its
+         $MEMWANT format; attachment 5 of xpt2loc.sas and 3, 5 and 8 of
+         xptcommn.sas are earlier versions): "%macro xpt2loc(libref=work,memlist=_all_,
          filespec=);", "This macro should be able to handle V5 transport
          files written by the XPORT engine. It should also handle V8 extended
          transport files written by the companion loc2xpt macro." src/
          xpt2loc.zig models the macro's walk of the file, 80 bytes at a time,
          and builds the data sets its generated DATA steps build:
          - MEMLIST= is read character by character as %make_memwant_fmt reads
-           it: quotes, a doubled quote, a closing N after a quote, a blank
-           outside quotes ending a name, each name upper-cased and cut to 32
+           it: quotes, a doubled quote, a closing N after a quote, a space
+           outside quotes ending a name (only the space: `%trim`; a tab, CR or
+           LF is part of a name), each name upper-cased and cut to 32
            characters (the format's `start $32`), _ALL_ every member. A member
-           named N is a name, not the end of a literal.
+           named N is a name, not the end of a literal. An empty MEMLIST=
+           reads no member and says nothing: the CNTLIN step's implicit OUTPUT
+           writes one row, start=' ', and OTHER='N' leaves every other name
+           out. A name holding a double quote is an ERROR: the macro writes it
+           into `start=upcase(left("&memname."))`, a syntax error, and reads
+           nothing.
          - A header is its 48-byte prefix (`buffer=:'HEADER RECORD*******
            MEMBER  HEADER RECORD!!!!!!!'`), tested in the macro's order.
          - The member name is 8 bytes in version 5 and 32 in version 8; the
@@ -685,7 +694,11 @@ header or function comment), with its guard and its check.
          - LABELV8 and LABELV9: each entry applies to the variable of its
            name (LABEL, FORMAT and INFORMAT statements on that name), not to
            its number; a LABELV9 format or informat text is used whole, as
-           written.
+           written. The entry is read into `buffer`, a $512 variable, so its
+           bytes past 512 are lost; the name is kept to 32 bytes ($32), the
+           label to 256 ($256), a format and an informat to 50 ($50).
+         - A NAMESTR type other than 1 or 2 is an ERROR: the macro writes
+           `length X 8;` and `input X $ASCIIw.`, which its step refuses.
          - The count: `substr(buffer,49,15)`, 15 characters; fifteen zeros
            are no count, anything else is read with `15.` and is exact, in a
            version 5 OBS header too. Without one, `fobslobs`:
@@ -703,13 +716,16 @@ header or function comment), with its guard and its check.
            the macro's XPRTFLT keys.
   Except: each a difference from the source or the smallest behaviour where
          the documentation and the source are silent, with its reason:
-         - A count of 0 or less, or with a fraction (as %LOC2XPT writes 0,
-           `put(nobs,15.)`, for a member with no observation): `_n_=nobs` is
-           never true and the source's step reads to the end of the file,
-           decoding a later member's headers and records as observations.
-           opensas reads to the end of the member's own records. Reason: the
-           source's result there is another member's bytes as data, which no
-           file means; for the last member both read the same.
+         - A count of 0 or less, or with a fraction: stated (as %LOC2XPT
+           writes 0, `put(nobs,15.)`, for a member with no observation) or
+           computed by fobslobs (a version 5 member with no record before the
+           next member, or one whose every record in its last 80-byte block
+           is all blanks). `_n_=nobs` is never true and the source's step
+           reads to the end of the file, decoding a later member's headers and
+           records as observations. opensas reads to the end of the member's
+           own records. Reason: the source's result there is another member's
+           bytes as data, which no file means; for the last member both read
+           the same.
          - A member with no variable: the source divides by a record length
            of 0 and its step has an INPUT with no variable. opensas makes the
            data set with no observation.
@@ -718,7 +734,10 @@ header or function comment), with its guard and its check.
            `6.` and BESTw. informats also read other forms (an exponent).
            Text no informat reads is no count, as SAS makes it missing.
          - Bytes after the last whole 80-byte record are not records of the
-           walk, and the step reads no observation they would complete.
+           walk (its getbytes would read them as a short last record). The
+           generated step reads them where its count reaches them, as RECFM=N
+           does (a stated count over the records, or a count of 0 or less in
+           the last member), but no observation they leave incomplete.
          - A short numeric (3 to 7 bytes) is zero-filled to 8 before it is
            decoded and before the missing keys are compared: the source's
            XPRTFLTw. lookup at those widths is not shown.
@@ -735,7 +754,8 @@ header or function comment), with its guard and its check.
            variable name that is not a SAS name under VALIDVARNAME=V7 and
            VALIDMEMNAME=COMPAT (blank, or a name literal the macro would
            write), a character length not 1 to 32767, a numeric length not 2
-           to 8 (1 is an error), two variables of one name, a member with no
+           to 8 (1 is an error), a type other than 1 or 2, two variables of
+           one name, a member with no
            or two OBS headers, and a file that ends inside a descriptor, the
            NAMESTRs or a LABELV8/LABELV9 section. The members before it are
            made; none after it, as SAS's batch run checks the later steps
@@ -748,8 +768,11 @@ header or function comment), with its guard and its check.
            generates no code.
          - The call runs where it is expanded, after the text before it has
            run, and leaves no text: SAS's macro generates DATA steps there. A
-           call inside a statement, and one through CALL EXECUTE, are gaps
-           (rc 2). The setup pass runs nothing.
+           call inside a statement, one inside a macro statement (`%let
+           x=%xpt2loc(...)`, `%put`, a `%if` condition, where SAS would put
+           the generated steps into the statement's text) and one through
+           CALL EXECUTE are gaps (rc 2) and make nothing. The setup pass runs
+           nothing.
          - Messages: a positional parameter is "More positional parameters
            found than defined." (the macro processor's message as SAS logs
            show it). The others are the smallest messages that name the
@@ -759,7 +782,8 @@ header or function comment), with its guard and its check.
            is not assigned.", an undeclared parameter "The keyword parameter
            <NAME> was not defined with the macro.", a keyword given twice
            "The keyword parameter <NAME> was given a value twice.", a
-           MEMLIST= naming nothing "%XPT2LOC: MEMLIST= names no member", no
+           MEMLIST= name with a double quote "%XPT2LOC: a MEMLIST= name holds
+           a double quote", no
            FILESPEC= "%XPT2LOC: FILESPEC= is required". Each is rc 1.
          - A file with no transport header creates nothing and says nothing,
            as the macro's walk finds no header.

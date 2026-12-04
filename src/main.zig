@@ -1187,12 +1187,13 @@ fn runXpt2loc(ctx_ptr: *anyopaque, args: sas.macro.Xpt2locArgs) std.mem.Allocato
         return;
     };
     // MEMLIST= as the macro's %make_memwant_fmt reads it, before the file
-    // is read; a list naming nothing builds no $MEMWANT format, so SAS's
-    // lookup fails (D-038)
-    const wanted = (try sas.xpt2loc.parseMemlist(a, args.memlist)) orelse {
-        userErr(ctx.diags, "%XPT2LOC: MEMLIST= names no member", .{});
+    // is read; a name with a double quote is a syntax error in the step
+    // that builds the $MEMWANT format (D-038)
+    const wanted = try sas.xpt2loc.parseMemlist(a, args.memlist);
+    if (wanted.quote_in_name) {
+        userErr(ctx.diags, "%XPT2LOC: a MEMLIST= name holds a double quote", .{});
         return;
-    };
+    }
     const work = eqi(args.libref, "work");
     if (!work and findLibref(ctx.librefs.items, args.libref) == null) {
         userErr(ctx.diags, "Libref {s} is not assigned.", .{args.libref});

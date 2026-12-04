@@ -6,6 +6,6 @@ stderr-count 1 ERROR: Libref nolib is not assigned.
 stderr-count 1 ERROR: The keyword parameter FORMAT was not defined with the macro.
 stderr-count 1 ERROR: More positional parameters found than defined.
 stderr-count 1 ERROR: The keyword parameter FILESPEC was given a value twice.
-stderr-count 1 ERROR: %XPT2LOC: MEMLIST= names no member
+stderr-count 1 ERROR: %XPT2LOC: a MEMLIST= name holds a double quote
 stderr-count 1 ERROR: %XPT2LOC: FILESPEC= is required
 stderr-count 8 ERROR

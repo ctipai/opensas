@@ -21,6 +21,9 @@ pub const Error = error{OutOfMemory};
 pub const Wanted = struct {
     all: bool = false,
     names: []const []const u8 = &.{},
+    /// A name holds a double quote: the macro writes it into
+    /// `start=upcase(left("<name>"))`, a syntax error, and reads nothing.
+    quote_in_name: bool = false,
 
     fn wants(self: Wanted, memname: []const u8) bool {
         if (self.all) return true;
@@ -29,15 +32,17 @@ pub const Wanted = struct {
     }
 };
 
-/// `%make_memwant_fmt(memlist)`, character by character as the macro reads
-/// it: a quote starts a quoted part, the other quote inside it is text, a
-/// doubled quote is one quote, an N right after the closing quote is the end
-/// of a name literal, and a blank outside quotes ends a name. Each name is
-/// upper-cased and left-aligned in 32 characters. `_ALL_` (as the whole of a
-/// name, compared with the blank the macro appends before it ends a name)
-/// selects every member. Null when the list names nothing: SAS then has no
-/// $MEMWANT format to look up.
-pub fn parseMemlist(a: std.mem.Allocator, ml: []const u8) Error!?Wanted {
+/// `%make_memwant_fmt(memlist)` (xptcommn.sas, attachment 10), character
+/// by character as the macro reads it: a quote starts a quoted part, the
+/// other quote inside it is text, a doubled quote is one quote, an N right
+/// after the closing quote ends a name literal, and a blank outside quotes
+/// ends a name. Only the space is a blank (`%trim`); a tab, CR or LF is part
+/// of a name. Each name is upper-cased and left-aligned in 32 characters.
+/// `_ALL_` (the whole name as accumulated, with the blank that ended it)
+/// selects every member. An empty list names nothing: the CNTLIN step's
+/// implicit OUTPUT writes one row, start=' ', so only a blank member name is
+/// wanted, and OTHER='N' (the fix's second step) leaves every other out.
+pub fn parseMemlist(a: std.mem.Allocator, ml: []const u8) Error!Wanted {
     var w: Wanted = .{};
     var names: std.ArrayList([]const u8) = .empty;
     var memname: std.ArrayList(u8) = .empty;
@@ -65,26 +70,27 @@ pub fn parseMemlist(a: std.mem.Allocator, ml: []const u8) Error!?Wanted {
             endlit = false;
         } else append = true;
         if (append) try memname.append(a, c);
-        const blank_c = c == ' ' or c == '\t' or c == '\n' or c == '\r';
-        const trimmed = std.mem.trim(u8, memname.items, " \t\r\n");
-        if ((trimmed.len != 0 and blank_c and quote == 0) or i == ml.len - 1) {
+        // %length(%trim(&memname)) ne 0 and %length(%trim(&c))=0
+        const trimmed = std.mem.trimEnd(u8, memname.items, " ");
+        if ((trimmed.len != 0 and c == ' ' and quote == 0) or i == ml.len - 1) {
             // %if "%upcase(&memname)"="_ALL_": the name as accumulated,
             // with an appended blank if the blank ended it
             if (std.ascii.eqlIgnoreCase(memname.items, "_all_")) {
                 w.all = true;
-                any = true;
             } else {
+                if (std.mem.indexOfScalar(u8, memname.items, '"') != null) w.quote_in_name = true;
                 // start=upcase(left("&memname.")), a $32 variable
                 const left = std.mem.trimStart(u8, memname.items, " ");
                 const up = try a.alloc(u8, @min(left.len, 32));
                 for (up, 0..) |*o, k| o.* = std.ascii.toUpper(left[k]);
                 try names.append(a, std.mem.trimEnd(u8, up, " "));
-                any = true;
             }
+            any = true;
             memname.clearRetainingCapacity();
         }
     }
-    if (!any) return null;
+    // no explicit OUTPUT ran: the implicit one writes start=' '
+    if (!any) try names.append(a, "");
     w.names = names.items;
     return w;
 }
@@ -157,6 +163,18 @@ fn readNum(field: []const u8) ?f64 {
     }
     if (digits == 0) return null;
     return std.fmt.parseFloat(f64, s) catch null;
+}
+
+/// substr(buffer, from+1, len) of a buffer that may be shorter: what lies
+/// inside it.
+fn substrOf(buf: []const u8, from: usize, len: usize) []const u8 {
+    if (from >= buf.len) return "";
+    return buf[from..@min(buf.len, from + len)];
+}
+
+/// A value assigned to a $n variable keeps its first n bytes.
+fn cut(s: []const u8, n: usize) []const u8 {
+    return s[0..@min(s.len, n)];
 }
 
 fn be16(b: []const u8) usize {
@@ -405,6 +423,9 @@ const Walk = struct {
                 if (!validName(name)) m.bad = "a variable name is not a SAS name";
                 if (is_char and (length == 0 or length > 32767)) m.bad = "a character variable's length is not 1 to 32767";
                 if (!is_char and (length < 2 or length > 8)) m.bad = "a numeric variable's length is not 2 to 8";
+                // a type other than 1 or 2: `length X 8;` (numeric) and
+                // `input X $ASCIIw.`, which the generated step refuses
+                if (vartype != 1 and vartype != 2) m.bad = "a variable's type is neither 1 (numeric) nor 2 (character)";
                 for (m.vars.items) |o| if (std.ascii.eqlIgnoreCase(o.name, name)) {
                     m.bad = "two variables have one name";
                 };
@@ -439,11 +460,14 @@ const Walk = struct {
             used += hl + body.len;
             const mi = self.cur orelse continue;
             const m = &self.members.items[mi];
-            // name=substr(buffer,1,name_len): a $32 variable
-            const name = std.mem.trimEnd(u8, body[0..@min(name_len, 32)], " ");
-            const label = std.mem.trimEnd(u8, body[name_len .. name_len + label_len], " ");
-            const format = std.mem.trimEnd(u8, body[name_len + label_len .. name_len + label_len + fl], " ");
-            const informat = std.mem.trimEnd(u8, body[name_len + label_len + fl ..], " ");
+            // getbytes fills `buffer`, a $512 variable: bytes past 512 are
+            // lost. Then name=substr(buffer,1,name_len) into a $32 variable,
+            // label into a $256 one, format and informat into $50 ones.
+            const buf = body[0..@min(body.len, 512)];
+            const name = std.mem.trimEnd(u8, cut(substrOf(buf, 0, name_len), 32), " ");
+            const label = std.mem.trimEnd(u8, cut(substrOf(buf, name_len, label_len), 256), " ");
+            const format = std.mem.trimEnd(u8, cut(substrOf(buf, name_len + label_len, fl), 50), " ");
+            const informat = std.mem.trimEnd(u8, cut(substrOf(buf, name_len + label_len + fl, il), 50), " ");
             // the entry labels the variable of its NAME (LABEL, FORMAT and
             // INFORMAT statements on that name); an entry whose name no
             // variable has is not applied (D-038)
@@ -809,7 +833,7 @@ test "%XPT2LOC (D-038): a member or variable name SAS cannot use is an error; a 
     var d = try textOnly(a, "n", "x");
     const f = try a.dupe(u8, try xport.write(a, &d));
     // member N: wanted by MEMLIST=N
-    const w = (try parseMemlist(a, "N")).?;
+    const w = try parseMemlist(a, "N");
     const r = try readLibrary(a, f, w);
     try t.expectEqual(@as(usize, 1), r.members.len);
     // a blank member name
@@ -827,19 +851,28 @@ test "%XPT2LOC (D-038): MEMLIST= read as %make_memwant_fmt reads it" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const w1 = (try parseMemlist(a, "dm 'it''s'n \"ae\"")).?;
+    const w1 = try parseMemlist(a, "dm 'it''s'n \"ae\"");
     try t.expect(!w1.all);
     try t.expectEqual(@as(usize, 3), w1.names.len);
     try t.expectEqualStrings("DM", w1.names[0]);
     try t.expectEqualStrings("IT'S", w1.names[1]);
     try t.expectEqualStrings("AE", w1.names[2]);
     // a name over 32 characters is cut to 32, as the format's $32 start
-    const w2 = (try parseMemlist(a, "a" ** 40)).?;
+    const w2 = try parseMemlist(a, "a" ** 40);
     try t.expectEqualStrings("A" ** 32, w2.names[0]);
     try t.expect(w2.wants("a" ** 32));
-    try t.expect((try parseMemlist(a, "_all_")).?.all);
-    try t.expect((try parseMemlist(a, "dm _ALL_")).?.all);
-    try t.expect((try parseMemlist(a, "")) == null);
+    try t.expect((try parseMemlist(a, "_all_")).all);
+    try t.expect((try parseMemlist(a, "dm _ALL_")).all);
+    // an empty list wants only a blank name: no member of a valid file
+    const we = try parseMemlist(a, "");
+    try t.expect(!we.all and we.wants("") and !we.wants("DM"));
+    // only the space separates names; a tab is part of a name
+    try t.expectEqual(@as(usize, 1), (try parseMemlist(a, "dm\tae")).names.len);
+    try t.expectEqual(@as(usize, 2), (try parseMemlist(a, "dm ae")).names.len);
+    // a double quote inside a name is the macro's syntax error
+    try t.expect((try parseMemlist(a, "'a\"b'")).quote_in_name);
+    try t.expect((try parseMemlist(a, "\"a\"\"b\"")).quote_in_name);
+    try t.expect(!(try parseMemlist(a, "'it''s'")).quote_in_name);
 }
 
 test "%XPT2LOC (D-038): a header is matched on its 48 bytes" {
@@ -875,11 +908,66 @@ test "%XPT2LOC (D-038): a header is matched on its 48 bytes" {
     bad2[m2 + 80 + 3] = 'x';
     try t.expectEqual(@as(usize, 0), (try all(a, bad2)).members.len);
     // MEMLIST= picks the second member only
-    const r2 = try readLibrary(a, lib, (try parseMemlist(a, "second")).?);
+    const r2 = try readLibrary(a, lib, try parseMemlist(a, "second"));
     try t.expectEqual(@as(usize, 1), r2.members.len);
     try t.expectEqualStrings("second", r2.members[0].name);
     // not a transport file: no member and no error
     const rn = try all(a, "not a transport file");
     try t.expectEqual(@as(usize, 0), rn.members.len);
     try t.expect(rn.err == null);
+}
+
+test "%XPT2LOC (D-038): a type other than 1 or 2 and two variables of one name are errors" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = Dataset.init(a, "ty");
+    _ = try d.addColumn("x", .num);
+    _ = try d.addColumn("y", .num);
+    try d.appendRow(&.{ .{ .num = 1 }, .{ .num = 2 } });
+    const f = try a.dupe(u8, try xport.write(a, &d));
+    try t.expect((try all(a, f)).err == null);
+    const ns = std.mem.indexOf(u8, f, "HEADER RECORD*******NAMESTR").? + 80;
+    const g = try a.dupe(u8, f);
+    g[ns + 1] = 3; // x's type 3
+    const r = try all(a, g);
+    try t.expectEqual(@as(usize, 0), r.members.len);
+    try t.expect(std.mem.indexOf(u8, r.err.?, "type") != null);
+    const h = try a.dupe(u8, f);
+    @memcpy(h[ns + 140 + 8 .. ns + 140 + 16], "X       "); // y named X
+    const r2 = try all(a, h);
+    try t.expectEqual(@as(usize, 0), r2.members.len);
+    try t.expectEqualStrings("two variables have one name", r2.err.?);
+}
+
+test "%XPT2LOC (D-038): LABELV8/LABELV9 texts as the macro's variables hold them" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = Dataset.init(a, "lv");
+    _ = try d.addColumn("x", .num);
+    try d.appendRow(&.{.{ .num = 1 }});
+    const v5 = try xport.write(a, &d);
+    // a label of 300 (label $256 keeps 256) and a format of 60 ($50 keeps 50)
+    const label = "L" ** 300;
+    const fmt = "F" ** 60;
+    var sec: std.ArrayList(u8) = .empty;
+    try sec.appendSlice(a, "HEADER RECORD*******LABELV9 HEADER RECORD!!!!!!!1" ++ " " ** 31);
+    for ([_]u16{ 1, 1, label.len, fmt.len, 0 }) |v| try sec.appendSlice(a, &.{ @intCast(v >> 8), @truncate(v) });
+    try sec.appendSlice(a, "x" ++ label ++ fmt);
+    while (sec.items.len % 80 != 0) try sec.append(a, ' ');
+    const ds = try one(a, try asV8(a, v5, sec.items));
+    try t.expectEqualStrings("L" ** 256, ds.columns.items[0].label.?);
+    try t.expectEqualStrings("F" ** 50, ds.columns.items[0].format.?);
+    // the entry's bytes past 512 are lost (buffer $512): a label of 600
+    // leaves 511 bytes after the name, so the format after it is empty
+    const long = "M" ** 600;
+    var s2: std.ArrayList(u8) = .empty;
+    try s2.appendSlice(a, "HEADER RECORD*******LABELV9 HEADER RECORD!!!!!!!1" ++ " " ** 31);
+    for ([_]u16{ 1, 1, long.len, 6, 0 }) |v| try s2.appendSlice(a, &.{ @intCast(v >> 8), @truncate(v) });
+    try s2.appendSlice(a, "x" ++ long ++ "DATE9.");
+    while (s2.items.len % 80 != 0) try s2.append(a, ' ');
+    const d2 = try one(a, try asV8(a, v5, s2.items));
+    try t.expectEqualStrings("M" ** 256, d2.columns.items[0].label.?);
+    try t.expect(d2.columns.items[0].format == null);
 }
