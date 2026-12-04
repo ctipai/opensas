@@ -1,0 +1,26 @@
+first statement: alpha=1 beta=1
+after a step: alpha=1 beta=1
+after a semicolon: alpha=1 beta=1
+text before the call ran first: id=a01
+unfinished step before: alpha=1 beta=1
+in a macro: alpha=1 beta=1
+three deep with a step before: id=a01
+three deep: alpha=1 beta=1
+then: alpha=1 beta=1
+else: alpha=0 beta=1
+then do with a step before: id=a01
+then do: alpha=1 beta=1
+else do: alpha=1 beta=0
+do loop: alpha=1 beta=1
+include: alpha=1 beta=1
+split over lines: alpha=1 beta=1
+two calls in a row: alpha=1 beta=1
+a double quote inside single quotes: alpha=1 beta=1
+doubled double quotes: alpha=1 beta=1
+doubled single quotes: alpha=1 beta=1
+a quote inside a comment: alpha=1 beta=1
+after a comment statement: alpha=1 beta=1
+after datalines holding a double quote: id=a01
+after datalines: alpha=1 beta=1
+after cards4 holding a double quote: id=a01
+after cards4: alpha=1 beta=1

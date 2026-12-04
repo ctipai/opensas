@@ -1,0 +1,6 @@
+# corpus assertions
+words before ran ended by data
+log-words ERROR: %XPT2LOC is supported only directly where a statement starts, in open code or in a macro's text
+stderr-count 1 ERROR: %XPT2LOC is supported only directly where a statement starts, in open code or in a macro's text
+stderr-count 1 ERROR
+stderr-count 0 after

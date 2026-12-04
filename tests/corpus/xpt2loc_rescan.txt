@@ -1,7 +1,0 @@
-none yet: alpha=0 beta=0
-a parameter unquoted in the macro: alpha=1 beta=1
-a let value unquoted in the macro: alpha=1 beta=1
-open code in str: alpha=1 beta=1
-open code in unquote: alpha=1 beta=1
-a then branch: alpha=1 beta=1
-str after a step: alpha=1 beta=1

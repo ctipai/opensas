@@ -673,9 +673,11 @@ header or function comment), with its guard and its check.
            it: quotes, a doubled quote, a closing N after a quote, a blank
            outside quotes ending a name, each name upper-cased and cut to 32
            characters (the format's `start $32`), _ALL_ every member. A member
-           named N is a name, not the end of a literal. A %STR-quoted blank is
-           a blank: the macro takes each character with %QSUBSTR, whose quoted
-           blank its %TRIM trims. Which characters are blanks: SAS's page for
+           named N is a name, not the end of a literal. A %STR-quoted blank in
+           the MEMLIST= value is a blank: an assumption, named (the macro
+           takes each character with %QSUBSTR and tests it with %TRIM; no
+           page found says that %TRIM trims a quoted blank). Which characters
+           are blanks: SAS's page for
            %TRIM ("%TRIM and %QTRIM Autocall Macro", SAS 9.3 Macro Language:
            Reference: "Trim trailing blanks.") does not say, and %TRIM's
            source is not among the attachments; opensas takes only the space
@@ -778,27 +780,36 @@ header or function comment), with its guard and its check.
            generates no code.
          - The call runs where it is expanded, after the text before it has
            run, and leaves no text: SAS's macro generates DATA steps there. It
-           runs where a statement starts in open code or in a macro's text,
-           and the re-scan of %STR, %QUOTE, %BQUOTE, %NRBQUOTE, %NRQUOTE and
-           %UNQUOTE is part of that text (`%unquote(&a)` in a macro body with
-           a=%nrstr(%xpt2loc(...)), `%str(%xpt2loc(...))` in open code). It
-           is a gap (rc 2), where SAS would put the generated steps into other
-           text: inside a statement (a DATA or PROC step statement, a
-           %STR or %UNQUOTE there included), inside a macro statement's value
-           (a %LET value, %PUT text, a %IF condition, %DO bounds, a %DO
-           %WHILE or %UNTIL condition, %GLOBAL or %LOCAL names, a %GOTO label,
-           %SYSCALL, %SYMDEL and the other macro statements), inside a
-           function's argument (%SYSFUNC, %QSYSFUNC, %EVAL, %SYSEVALF, %SYSGET,
-           %SUPERQ, %SYMEXIST, %SYMGLOBL, %SYMLOCAL, %SYSMACEXIST, %SYSRC and
-           every other macro function, a quoting function inside one of these
-           included), a macro's keyword or positional parameter value, another
-           %XPT2LOC's argument, and text CALL EXECUTE queues. Each is one
-           ERROR, "%XPT2LOC is supported only where a statement starts, in
-           open code or in a macro's text", and the run ends there as at
-           %ABORT in a macro: nothing after the call is expanded or run, the
-           unfinished step the call stands in does not run, and no data set is
-           made (a DATA step that queued the call through CALL EXECUTE runs to
-           its end first). The setup pass runs nothing.
+           runs only where it is written directly where a statement starts,
+           in open code or in a macro's text (a macro called from there, a
+           %THEN or %ELSE branch, a %DO body, an %INCLUDE file). That a
+           statement starts is read forward over the program text since the
+           last step ran: a `;` inside a quoted literal (either quote,
+           doubled quotes kept inside), a `/* */` comment, a `* ...;` comment
+           statement or DATALINES data ends no statement. Everywhere else it
+           is refused, a limit of opensas and not SAS behaviour: SAS runs
+           some of these calls; opensas refuses them and ends the run.
+           Refused: inside a statement (a step statement, a quoted literal
+           after its `;`); in any text resolved apart from the program's own
+           scan: the re-scan of %STR, %QUOTE, %BQUOTE, %NRBQUOTE, %NRQUOTE and
+           %UNQUOTE (also `%unquote(&a)` with a=%nrstr(%xpt2loc(...))), a
+           %LET value, %PUT text, a %IF condition, %DO bounds, a %DO %WHILE or
+           %UNTIL condition, %GLOBAL, %LOCAL or %SYMDEL names, a %GOTO label,
+           %SYSCALL arguments, the argument of %SYSFUNC, %QSYSFUNC, %EVAL,
+           %SYSEVALF, %SYSGET, %SUPERQ, %SYMEXIST, %SYSMACEXIST, %SYSRC and
+           every other macro function, a macro's keyword or positional
+           parameter value, another %XPT2LOC's argument; and text CALL
+           EXECUTE queues. Each is one ERROR, "%XPT2LOC is supported only
+           directly where a statement starts, in open code or in a macro's
+           text", and the run ends there as at %ABORT in a macro: the whole
+           steps before the call run (up to a RUN; or QUIT;, the end of data
+           lines, or a DATA or PROC statement), the unfinished step the call
+           stands in does not, nothing after the call is expanded or run, and
+           no data set is read (a DATA step that queued the call by CALL
+           EXECUTE runs to its end first). The setup pass runs nothing.
+           Reason: inside other text SAS puts the generated steps into that
+           text; opensas generates no text, so it cannot run such a call as
+           SAS does. Refusing it is the smallest behaviour, named.
          - Messages: a positional parameter is "More positional parameters
            found than defined." (the macro processor's message as SAS logs
            show it). The others are the smallest messages that name the
@@ -817,8 +828,9 @@ header or function comment), with its guard and its check.
            and %XPT2LOC: no SAS page found shows that log.
          %LOC2XPT is not added: the fork writes version 5 only.
   Check: tests/corpus/xport_v8_engine_rejects.sas, xpt2loc_members.sas,
-         xpt2loc_count.sas, xpt2loc_errors.sas, xpt2loc_rescan.sas, the
-         twenty-nine xpt2loc_gap_*.sas (one per refused place),
+         xpt2loc_count.sas, xpt2loc_errors.sas, xpt2loc_direct.sas, the
+         forty-six xpt2loc_gap_*.sas (one per refused place, and
+         xpt2loc_gap_whole_steps.sas),
          xport_v8_read.sas, xport_v8_longmember.sas,
          xport_v8_text_only_blank_records.sas,
          xport_v8_text_count_blank_records.sas, exist_xport_member.sas; the

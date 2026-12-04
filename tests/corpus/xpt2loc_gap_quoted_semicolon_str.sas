@@ -1,0 +1,16 @@
+/* %XPT2LOC (D-038) reached through a double-quoted literal after its `;`, through %STR, in a macro is refused (exit 2). SAS
+   runs some of these calls; opensas runs %XPT2LOC only where it is written
+   directly where a statement starts, refuses it elsewhere and ends the run:
+   nothing after it is expanded or run, the unfinished step (x=99) does not
+   run, and no data set is read. The transport file (ALPHA, x=1, made-up
+   data) is made here, so a call that ran would make WORK.ALPHA.
+   expect-rc: 2 */
+data alpha; x=1; run;
+libname out xport "alpha.xpt";
+proc copy in=work out=out; select alpha; run;
+proc datasets lib=work kill nolist; quit;
+filename tf "alpha.xpt";
+data _null_; put "before"; run;
+%macro p; data alpha; x=99; put "x;%str(%xpt2loc(filespec=tf))"; run; data _null_; set alpha; put x=; run; %mend; %p
+%put after;
+data _null_; put "alpha=%sysfunc(exist(work.alpha))"; run;
