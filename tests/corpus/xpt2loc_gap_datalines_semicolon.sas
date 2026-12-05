@@ -1,6 +1,6 @@
 /* %XPT2LOC (D-038) after DATALINES data with a semicolon inside a line is
-   refused: the interpreter keeps the line as data, and SAS leaves data with
-   semicolons to DATALINES4, a reading the run cannot vouch for.
+   refused: the interpreter keeps the line as data (what SAS does is not
+   confirmed by a source), a reading the run cannot vouch for.
    The transport file (ALPHA, x=1, made-up data) is made here, so a call
    that ran would make WORK.ALPHA.
    expect-rc: 2 */

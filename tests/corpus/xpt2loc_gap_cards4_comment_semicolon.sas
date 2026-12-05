@@ -1,7 +1,8 @@
-/* %XPT2LOC (D-038) after CARDS4 with a comment before its semicolon, inside
-   the data lines SAS reads there (the interpreter takes no data lines there).
-   The run ends at the call: nothing after it runs. The transport file (ALPHA,
-   x=1, made-up data) is made here, so a call that ran would make WORK.ALPHA.
+/* %XPT2LOC (D-038) after CARDS4 with a comment before its semicolon: the
+   interpreter takes no data lines there (what SAS reads is not confirmed by a
+   source). The run ends at the call: nothing after it runs. The transport
+   file (ALPHA, x=1, made-up data) is made here, so a call that ran would make
+   WORK.ALPHA.
    expect-rc: 2 */
 data alpha; x=1; run;
 libname out xport "alpha.xpt";

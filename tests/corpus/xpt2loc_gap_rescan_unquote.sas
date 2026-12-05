@@ -1,5 +1,5 @@
-/* %XPT2LOC (D-038) reached through %UNQUOTE where a statement starts is refused (exit 2). SAS
-   runs some of these calls; opensas runs %XPT2LOC only as the first
+/* %XPT2LOC (D-038) reached through %UNQUOTE where a statement starts is refused (exit 2). What SAS
+   does there is not confirmed by a source; opensas runs %XPT2LOC only as the first
    text of a line in open code with no macro quoting before it, refuses it elsewhere and ends the run:
    nothing after it is expanded or run, the unfinished step (x=99) does not
    run, and no data set is read. The transport file (ALPHA, x=1, made-up

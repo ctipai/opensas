@@ -1,6 +1,6 @@
 /* %XPT2LOC (D-038) inside a literal left open earlier is refused. A data
    line holds an apostrophe, which the macro processor and the chunker read
-   as a literal; SAS reads the call as text inside the TITLE literal. The
+   as a literal; the interpreter reads the call inside the TITLE literal. The
    program text is read from its start, and data lines with a quote are a
    reading the run cannot vouch for: the call is refused.
    The transport file (ALPHA, x=1, made-up data) is made here, so a call

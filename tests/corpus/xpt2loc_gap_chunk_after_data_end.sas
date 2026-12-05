@@ -1,7 +1,8 @@
 /* %XPT2LOC (D-038) after a chunk of the program that the reading cannot
    vouch for is refused, though the call is the first text of the next
    chunk: the chunk's data lines end at a line with text after its
-   semicolon, which the interpreter does not read and SAS does. The chunker
+   semicolon, which the interpreter does not read (what SAS reads is not
+   confirmed by a source). The chunker
    cuts the program at the RUN; after the %LET line, where the macro
    processor runs no step, so the chunk reaches the interpreter whole.
    The transport file (ALPHA, x=1, made-up data) is made here, so a call
