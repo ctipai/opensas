@@ -795,48 +795,107 @@ header or function comment), with its guard and its check.
            2. The first text of its line: in the program text, only blanks and
               tabs stand between the last line feed before the call (or the
               program's start) and the call.
-           3. No macro quoting before it: no quoting function has run in the
-              run before the call. The quoting functions are %STR, %NRSTR,
-              %QUOTE, %NRQUOTE, %BQUOTE, %NRBQUOTE, %SUPERQ, %UNQUOTE and the
-              Q functions %QSCAN, %QSUBSTR, %QUPCASE, %QLOWCASE, %QLEFT,
-              %QTRIM, %QCMPRES and %QSYSFUNC. The test is a flag that the
-              macro layer sets whenever it reads one of these names as a macro
-              call, wherever the text comes from: the program, an %INCLUDE
-              file, an autocall member, a macro's text, a value, CALL
-              EXECUTE's text, and a %XPT2LOC call's own arguments (for the
-              calls after it). CALL EXECUTE text that opensas refuses for its
-              %STR, %NRSTR, %QUOTE, %BQUOTE, %NRBQUOTE or %UNQUOTE, with its
-              own ERROR before reading it, sets the flag too. Quoting that is
-              written but never runs (in a comment, a single-quoted literal,
-              a macro that is not called) does not set it, as it masks no
-              text. The macro
-              layer masks a quoted character with a marker byte (0x01 to
-              0x08, 0x0E to 0x17); written in the program itself, such a byte
-              hides a character from the tests as quoting would, and test 4
-              refuses any of them. So no program hides quoting from the rule:
-              the flag is set, or test 4 refuses.
+           3. No macro quoting before it. The quoting functions are %STR,
+              %NRSTR, %QUOTE, %NRQUOTE, %BQUOTE, %NRBQUOTE, %SUPERQ, %UNQUOTE,
+              the Q functions %QSCAN, %QSUBSTR, %QUPCASE, %QLOWCASE, %QLEFT,
+              %QTRIM, %QCMPRES and %QSYSFUNC, and the QK functions %QKSCAN,
+              %QKSUBSTR, %QKUPCASE, %QKLOWCASE, %QKLEFT, %QKTRIM and
+              %QKCMPRES. The test is a flag, set:
+              - by the source text: one of these names, in any case, right
+                after a `%`, anywhere in the program text before the call
+                (in a comment, a literal, a macro that is never called, an
+                argument: run or not), in an %INCLUDE file or an autocall
+                member the macro layer read, in CALL EXECUTE's text, in any
+                text handed to the interpreter, and in the argument of the
+                DATA step function RESOLVE when it runs (SAS's RESOLVE runs
+                macro calls; opensas's does not);
+              - when the macro layer reads one of these names as a macro call,
+                wherever the text comes from (a name built at run time, such
+                as `%&f(a)`, included);
+              - when CALL EXECUTE text is refused for its %STR, %NRSTR,
+                %QUOTE, %BQUOTE, %NRBQUOTE or %UNQUOTE, with its own ERROR
+                before it is read.
+              The macro layer masks a quoted character with a marker byte
+              (0x01 to 0x08, 0x0E to 0x17); written in the program itself,
+              such a byte hides a character from the tests as quoting would,
+              and test 4 refuses any of them. So no program hides quoting
+              from the rule: the flag is set, or test 4 refuses. DOSUBL is
+              not supported by opensas (its step ERROR skips the call, below).
            4. Where a statement starts: each text handed to the interpreter
               before the call (a step flushed at its RUN; or QUIT;, a chunk's
               remainder, CALL EXECUTE's text, and the text not yet run when
-              the call is reached), read from a statement start as the
-              interpreter reads it (lexer.zig), surely ends where a statement
-              starts. A `;` inside a quoted literal (either quote) or a /* */
-              comment ends no statement. After DATALINES, CARDS or LINES
-              where a statement starts, the data lines run to the line whose
-              first character other than a blank, a tab or a CR is `;`; after
-              DATALINES4 or CARDS4, to the line that starts so with `;;;;`.
+              the call is reached), read from a statement start, surely ends
+              where a statement starts both as SAS reads it and as the
+              interpreter reads it (lexer.zig). Where the two readings
+              differ, or SAS's is not confirmed by a source, the text is not
+              sure. Read as sure:
+              - a `;` ends a statement outside a quoted literal (either
+                quote, a doubled quote staying inside) and a comment; the
+                literal (SAS 9.4 Language Reference: Concepts, Character
+                Constants) and the /* */ comment, which "can contain
+                semicolons or unmatched quotation marks" (SAS 9.4 Macro
+                Language: Reference, %* Macro Comment Statement,
+                Comparisons), are read as the interpreter reads them;
+              - a `*` comment statement holding no quotation mark and no /*,
+                which runs to its `;` for SAS and for the interpreter;
+              - DATALINES, CARDS or LINES (aliases: SAS 9.4 Statements:
+                Reference, DATALINES) where a statement starts in a DATA
+                step, followed by blanks or tabs and `;` and nothing more on
+                its line: the data lines run to the line that holds `;` in
+                column 1 and nothing more but blanks, tabs and a CR ("Data
+                lines cannot contain semicolons", "Use a null statement (a
+                single semicolon) to indicate the end of the input data",
+                DATALINES);
+              - DATALINES4 or CARDS4 (aliases, DATALINES4) the same way, to
+                the line that holds `;;;;` in columns 1 through 4 and nothing
+                more but blanks, tabs and a CR ("Follow the data lines with
+                four consecutive semicolons that are located in columns 1
+                through 4", DATALINES4).
               Not sure, so the call is refused, and every later call once the
-              text was handed over: a marker byte; a literal or a comment
-              still open; text that ends inside a statement or data lines;
-              LINES4, PARMCARDS or PARMCARDS4 where a statement starts (the
-              interpreter reads no data lines after them); a data keyword
-              followed by anything but blanks or tabs and `;` (a comment, `=`,
-              a line end), or by more text on its line after the `;`; data
-              lines holding a quote or /* (the macro layer and the program's
-              chunker read a literal or a comment from there); a `;` inside a
-              line of DATALINES, CARDS or LINES data (the interpreter keeps
-              the line as data); text after the `;` or `;;;;` that ends data
-              lines (the interpreter does not read it).
+              text was handed over:
+              - a marker byte;
+              - a literal or a comment still open; text that ends inside a
+                statement or data lines;
+              - a /* inside a /* */ comment (the interpreter ends the comment
+                at the first */; that SAS does is not confirmed);
+              - a `*` comment holding a quotation mark or /*: SAS tokenizes
+                it, so it "cannot contain semicolons or unmatched quotation
+                marks" (%* Macro Comment Statement, Comparisons) and a quoted
+                `;` does not end it; the interpreter reads it raw to its
+                first `;`;
+              - a %* comment holding a quotation mark or /*: SAS's
+                "Quotation marks within a macro comment must match" and a
+                quoted `;` does not end it (%* Macro Comment Statement); the
+                macro layer ends it at its first `;`;
+              - LINES4, PARMCARDS or PARMCARDS4 where a statement starts:
+                LINES4 is an alias of DATALINES4 for SAS, and the interpreter
+                reads no data lines after any of them;
+              - a data keyword outside a DATA step (no DATA statement since
+                the last RUN, QUIT, PROC or data lines): SAS reads data lines
+                as "the last statement in the DATA step" (DATALINES); what
+                it reads elsewhere is not confirmed;
+              - a data keyword followed by anything but blanks or tabs and
+                `;` (a comment, `=`, a line end), or by more text on its line
+                after the `;` (the interpreter ignores it; SAS is not
+                confirmed);
+              - data lines holding a quote or /* (the macro layer and the
+                program's chunker read a literal or a comment from there);
+              - an ending line not in column 1: ` ;;;;`, a tab or a CR before
+                it, ends the data for the interpreter, which trims the line,
+                but is data for SAS; ` ;` after DATALINES: SAS's data lines
+                hold no `;`, and where SAS then ends them is not confirmed;
+              - a `;;;;` elsewhere in a line of DATALINES4 or CARDS4 data, or
+                a `;` elsewhere in a line of DATALINES, CARDS or LINES data
+                (the interpreter keeps the line as data; SAS is not
+                confirmed);
+              - text after the `;` or `;;;;` that ends data lines (the
+                interpreter does not read it).
+           After a step error, the call is skipped as a step is (D-034): it
+           reads nothing and writes or replaces no data set, and the log
+           says "The SAS System stopped processing this step because of
+           errors." SAS's macro would generate DATA steps there, which
+           D-034 skips. `options nosyntaxcheck;` lets it run, as it does a
+           step.
            The text before the call that has not run yet runs first, as at a
            step boundary, so an unfinished step before the call ends there.
            A refused call is one ERROR, "%XPT2LOC is supported only as the
@@ -889,8 +948,9 @@ header or function comment), with its guard and its check.
   Check: tests/corpus/xport_v8_engine_rejects.sas, xpt2loc_members.sas,
          xpt2loc_members_blanks.sas, xpt2loc_count.sas, xpt2loc_errors.sas,
          xpt2loc_direct.sas and xpt2loc_direct_crlf.sas (the one form),
-         xpt2loc_quoting_not_run.sas, xpt2loc_not_a_call.sas, the
-         ninety-seven xpt2loc_gap_*.sas (one refused place each, with
+         xpt2loc_not_a_call.sas, xpt2loc_after_step_error.sas,
+         xpt2loc_after_step_error_nosyntaxcheck.sas, the
+         xpt2loc_gap_*.sas (one refused place each, with
          xpt2loc_gap_pending_text.sas, xpt2loc_gap_pending_datalines.sas,
          xpt2loc_gap_callexec_pending.sas, xpt2loc_gap_halt_sql.sas and
          xpt2loc_gap_halt_global.sas for the text not yet run, which does
@@ -899,4 +959,6 @@ header or function comment), with its guard and its check.
          xport_v8_text_count_blank_records.sas, exist_xport_member.sas; the
          D-038 unit tests in src/xpt2loc.zig, src/xport.zig and src/macro.zig;
          a differential test of %XPT2LOC against a model of the source
-         (6,000 generated and damaged files, 0 unexplained differences).
+         (6,000 generated and damaged files, 0 unexplained differences);
+         generated programs that place the call in each class (must run,
+         must refuse), with no call run where it must be refused.
