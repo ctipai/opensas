@@ -808,10 +808,13 @@ header or function comment), with its guard and its check.
                 member the macro layer read, in CALL EXECUTE's text, in any
                 text handed to the interpreter, and in the argument of the
                 DATA step function RESOLVE when it runs (SAS's RESOLVE runs
-                macro calls; opensas's does not);
+                macro calls; opensas's does not), and in a macro variable's
+                value when it is set (`%let v=%&f(a);` with f=str leaves the
+                text `%str(a)` there: the macro layer does not run a call
+                whose name is built from a macro variable; whether SAS does
+                is not confirmed by a source);
               - when the macro layer reads one of these names as a macro call,
-                wherever the text comes from (a name built at run time, such
-                as `%&f(a)`, included);
+                wherever the text comes from;
               - when CALL EXECUTE text is refused for its %STR, %NRSTR,
                 %QUOTE, %BQUOTE, %NRBQUOTE or %UNQUOTE, with its own ERROR
                 before it is read.
