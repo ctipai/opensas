@@ -491,6 +491,9 @@ const State = struct {
     /// `bytes` must not alias the var's current buffer (getVar slices are
     /// consumed or snapshotted by callers before any setVar — see syscallSort).
     fn putOwned(st: *State, name: []const u8, bytes: []const u8) Error!void {
+        // a value naming a quoting function (`%&f(a)` with f=str, which this
+        // layer does not run and SAS does): no later %XPT2LOC runs (D-038)
+        if (namesQuoting(bytes)) st.quoted = true;
         var kbuf: [256]u8 = undefined;
         const lower: ?[]const u8 = if (name.len <= kbuf.len) std.ascii.lowerString(&kbuf, name) else null;
         const lname = lower orelse try lowerDup(st.a, name);
