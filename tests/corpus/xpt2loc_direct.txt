@@ -1,0 +1,24 @@
+first statement: alpha=1 beta=1
+after a step: alpha=1 beta=1
+after a semicolon: alpha=1 beta=1
+text before the call ran first: id=a01
+unfinished step before: alpha=1 beta=1
+after blanks: alpha=1 beta=1
+after a tab: alpha=1 beta=1
+split over lines: alpha=1 beta=1
+two calls in a row: alpha=1 beta=1
+after a let: alpha=1 beta=1
+after an include: alpha=1 beta=1
+after literals holding quotes and semicolons: alpha=1 beta=1
+after a comment holding a quote: alpha=1 beta=1
+after a comment statement: alpha=1 beta=1
+after datalines: id=a01
+after datalines: alpha=1 beta=1
+after cards: id=a01
+after cards: alpha=1 beta=1
+after lines: id=a01
+after lines: alpha=1 beta=1
+after cards4 holding semicolons: id=a01
+after cards4: alpha=1 beta=1
+after datalines4: id=a01
+after datalines4: alpha=1 beta=1

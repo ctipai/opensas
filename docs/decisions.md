@@ -586,7 +586,8 @@ header or function comment), with its guard and its check.
          a byte other than a blank, a NUL, a CR or a LF.
          Every other file reads exactly as before, in its output, its log and
          its exit code: a member with a numeric column, a member with a
-         stated version 8 count, a text-only member with no blank record
+         stated version 8 count (a version 8 file is read by %XPT2LOC only:
+         D-038), a text-only member with no blank record
          before a record with a value (its closing blank records are dropped,
          as before), and any bytes after a member (a LF, a CR LF, NULs,
          blanks, other bytes). The change applies only where the section is
@@ -638,3 +639,329 @@ header or function comment), with its guard and its check.
          infile_recfm_f_short.sas, infile_recfm_gap.sas,
          infile_recfm_f_no_lrecl.sas; the D-037 unit tests in src/xport.zig,
          src/parser.zig and src/exec.zig.
+- D-038 The XPORT engine reads version 5 only; %XPT2LOC reads version 5 and 8.
+  [area: io] [files: src/xport.zig, src/xpt2loc.zig, src/macro.zig, src/main.zig, src/exec.zig, src/io.zig, src/dsfns.zig]
+  Basis: the owner's rule of 2026-12-04: opensas changes only where it very
+         likely has a bug and the fix is SAS behaviour, or where it lacks a
+         documented SAS function or option; where the documentation is silent,
+         the smallest behaviour, named. The fork's version 8 read through the
+         XPORT engine was definitely not SAS behaviour, and %XPT2LOC is a SAS
+         autocall macro opensas lacked.
+  Rule:  LIBNAME ... XPORT and every path through the engine (SET, MERGE,
+         PROC CONTENTS, PROC COPY, OPEN, EXIST, a directory library's .xpt
+         member) reject a file whose first header is LIBV8: nothing is read,
+         nothing is written. Evidence: "Record Layout for a SAS Version 8 or 9
+         Data Set in SAS Transport Format", "Differences between Version 6 and
+         Version 8 File Types": "The header records for Version 8-style
+         transport files are all different from their Version 6 counterparts
+         in order to ensure that the files are rejected by the XPORT engine and
+         recognized differently by the %XPT2LOC macro." A version 5 file reads
+         exactly as before (D-037).
+         `%xpt2loc(libref=work, memlist=_all_, filespec=)` does what SAS's
+         published source of the macro does (Usage Note 46944, "New SAS
+         transport format and tools available": xpt2loc.sas as attachment 9,
+         fusion_46944_9_xpt2loc.sas.txt, and xptcommn.sas as attachment 10,
+         fusion_46944_10_xptcommn.sas.txt, the version with OTHER='N' in its
+         $MEMWANT format; attachment 5 of xpt2loc.sas and 3, 5 and 8 of
+         xptcommn.sas are earlier versions): "%macro xpt2loc(libref=work,memlist=_all_,
+         filespec=);", "This macro should be able to handle V5 transport
+         files written by the XPORT engine. It should also handle V8 extended
+         transport files written by the companion loc2xpt macro." src/
+         xpt2loc.zig models the macro's walk of the file, 80 bytes at a time,
+         and builds the data sets its generated DATA steps build:
+         - MEMLIST= is read character by character as %make_memwant_fmt reads
+           it: quotes, a doubled quote, a closing N after a quote, a blank
+           outside quotes ending a name, each name upper-cased and cut to 32
+           characters (the format's `start $32`), _ALL_ every member. A member
+           named N is a name, not the end of a literal. A %STR-quoted blank in
+           the MEMLIST= value is a blank: an assumption, named (the macro
+           takes each character with %QSUBSTR and tests it with %TRIM; no
+           page found says that %TRIM trims a quoted blank). Which characters
+           are blanks: SAS's page for
+           %TRIM ("%TRIM and %QTRIM Autocall Macro", SAS 9.3 Macro Language:
+           Reference: "Trim trailing blanks.") does not say, and %TRIM's
+           source is not among the attachments; opensas takes only the space
+           as a blank (an assumption, named), so a tab, CR or LF is part of a
+           name. An empty MEMLIST= reads no member and says nothing: the
+           CNTLIN step's implicit OUTPUT writes one row, start=' ', and
+           OTHER='N' leaves every other name out. The macro writes each name
+           into `start=upcase(left("&memname."))`: an even run of double
+           quotes in a name is the string's doubled quote, one `"` in the
+           name (`'a""b'` is the name A"B, no member, no error); an odd run
+           ends the string early, a syntax error, and opensas gives an ERROR
+           and reads nothing.
+         - A header is its 48-byte prefix (`buffer=:'HEADER RECORD*******
+           MEMBER  HEADER RECORD!!!!!!!'`), tested in the macro's order.
+         - The member name is 8 bytes in version 5 and 32 in version 8; the
+           data set label is the descriptor's 40 bytes at 113.
+         - NAMESTR: the v8 long name at 89, the label used only when
+           0 < label length <= 40 (`if 0<label_len<=40`), a format or
+           informat written only when its name length is 8 or less, with `$`
+           put before a character variable's name that lacks one, then the
+           width if not 0, a period, the decimals if not 0. A numeric of
+           length 2 has length 3 (`if vartype=1 and l=2 ... then l=3`) and is
+           read with its 2 bytes.
+         - LABELV8 and LABELV9: each entry applies to the variable of its
+           name (LABEL, FORMAT and INFORMAT statements on that name), not to
+           its number; a LABELV9 format or informat text is used whole, as
+           written. The entry is read into `buffer`, a $512 variable, so its
+           bytes past 512 are lost; the name is kept to 32 bytes ($32), the
+           label to 256 ($256), a format and an informat to 50 ($50).
+         - A NAMESTR type other than 1 or 2: the macro writes the NAMESTR's
+           own length (`put 'length ' nliteral +1 c l ';'`, with no `$`) and
+           `input X $ASCIIw.`; no page shows what SAS's step then does.
+           opensas gives an ERROR (below), the smallest behaviour, named.
+         - The count: `substr(buffer,49,15)`, 15 characters; fifteen zeros
+           are no count, anything else is read with `15.` and is exact, in a
+           version 5 OBS header too. Without one, `fobslobs`:
+           floor(records * 80 / record length), and when a record is under 80
+           bytes the records inside the last 80-byte record that are all
+           blanks (`ne ' '`: a zero byte is not a blank) are dropped from the
+           end ("a legitimate observation with all blanks will be
+           discarded").
+         - The generated step (`if _n_=1 then input @firstobs @; input ...
+           @@; output; if _n_=nobs then stop;`) reads the count's records from
+           the first record after the OBS header; a count over the records
+           there reads on to the end of the file (into a later member, as the
+           step does), never past it. Text is $ASCIIw.: every byte is data,
+           NUL bytes too; a numeric is IBM floating point, its missing values
+           the macro's XPRTFLT keys.
+  Except: each a difference from the source or the smallest behaviour where
+         the documentation and the source are silent, with its reason:
+         - A count of 0 or less, or with a fraction: stated (as %LOC2XPT
+           writes 0, `put(nobs,15.)`, for a member with no observation) or
+           computed by fobslobs (a version 5 member with no record before the
+           next member, or one all of whose records lie in its last 80-byte
+           block and are all blanks). `_n_=nobs` is never true and the source's step
+           reads to the end of the file, decoding a later member's headers and
+           records as observations. opensas reads to the end of the member's
+           own records. Reason: the source's result there is another member's
+           bytes as data, which no file means; for the last member both read
+           the same.
+         - A member with no variable: the source divides by a record length
+           of 0 and its step has an INPUT with no variable. opensas makes the
+           data set with no observation.
+         - The count and the NAMESTR and LABELV8/LABELV9 counts are read as
+           blanks around a sign, digits and one decimal point; SAS's `15.`,
+           `6.` and BESTw. informats also read other forms (an exponent).
+           Text no informat reads is no count, as SAS makes it missing.
+         - Bytes after the last whole 80-byte record are not records of the
+           walk (its getbytes would read them as a short last record). The
+           generated step reads them where its count reaches them, as RECFM=N
+           does (a stated count over the records, or a count of 0 or less in
+           the last member), but no observation they leave incomplete.
+         - A short numeric (3 to 7 bytes) is zero-filled to 8 before it is
+           decoded and before the missing keys are compared: the source's
+           XPRTFLTw. lookup at those widths is not shown.
+         - A LABELV8/LABELV9 entry naming no variable of the member applies
+           to nothing. In the source its FORMAT statement would add a
+           numeric variable of that name; the smallest behaviour.
+         - A format or informat the session lacks, or a text that is no
+           format name (a damaged NAMESTR): SAS's generated step stops on it
+           (FMTERR, or a syntax error). opensas makes the data set with the
+           format it can read attached, and a missing one's ERROR comes when
+           a step uses it. Reason: the read does not look formats up.
+         - A member whose generated step SAS cannot run, each an ERROR, rc 1,
+           naming the file and the cause (the smallest message): a member or
+           variable name that is not a SAS name under VALIDVARNAME=V7 and
+           VALIDMEMNAME=COMPAT (blank, or a name literal the macro would
+           write), a character length not 1 to 32767, a numeric length not 2
+           to 8 (1 is an error), a type other than 1 or 2, two variables of
+           one name, a member with no
+           or two OBS headers, and a file that ends inside a descriptor, the
+           NAMESTRs or a LABELV8/LABELV9 section. The members before it are
+           made; none after it, as SAS's batch run checks the later steps
+           only (OBS=0) after the first error. A missing count where the
+           NAMESTR or LABELV8/LABELV9 header needs one is the same ERROR.
+         - Not reproduced: the generated code and its log; the WORK.CNTLIN
+           data set; the $MEMWANT and XPRTFLT formats; the temporary filerefs
+           INPTSTMT, METADATA and SASCODE; the global macro variables DCB,
+           V6COMP and SINGMEM. Reason: opensas reads the file itself and
+           generates no code.
+         - Where the call runs: a limit of opensas, not SAS behaviour (the
+           owner's ruling of 2026-12-05). The call runs where the macro layer
+           reaches it, after the text before it has run, and leaves no text;
+           SAS's macro generates DATA steps there. It runs in one form only,
+           and every other call is refused. The form is four tests, made on
+           what opensas holds when the macro layer reaches the call
+           (xpt2locMayRun in src/macro.zig); each fails closed:
+           1. Open code: the call is in the program's own text as the
+              top-level scan reads it (the chunk Session.expandExec was given,
+              compared by address and length). Not in a macro's text, an
+              %INCLUDE file, a value (%LET, %PUT, %IF, %DO, %SYSFUNC and the
+              other functions, a macro's or another %XPT2LOC's argument), the
+              re-scan of a quoting function or %UNQUOTE, an open-code %IF or
+              %DO block, or CALL EXECUTE's text.
+           2. The first text of its line: in the program text, only blanks and
+              tabs stand between the last line feed before the call (or the
+              program's start) and the call.
+           3. No macro quoting before it. The quoting functions are %STR,
+              %NRSTR, %QUOTE, %NRQUOTE, %BQUOTE, %NRBQUOTE, %SUPERQ, %UNQUOTE,
+              the Q functions %QSCAN, %QSUBSTR, %QUPCASE, %QLOWCASE, %QLEFT,
+              %QTRIM, %QCMPRES and %QSYSFUNC, and the QK functions %QKSCAN,
+              %QKSUBSTR, %QKUPCASE, %QKLOWCASE, %QKLEFT, %QKTRIM and
+              %QKCMPRES. The test is a flag, set:
+              - by the source text: one of these names, in any case, right
+                after a `%`, anywhere in the program text before the call
+                (in a comment, a literal, a macro that is never called, an
+                argument: run or not), in an %INCLUDE file or an autocall
+                member the macro layer read, in CALL EXECUTE's text, in any
+                text handed to the interpreter, and in the argument of the
+                DATA step function RESOLVE when it runs (SAS's RESOLVE runs
+                macro calls; opensas's does not), and in a macro variable's
+                value when it is set (`%let v=%&f(a);` with f=str leaves the
+                text `%str(a)` there: the macro layer does not run a call
+                whose name is built from a macro variable; whether SAS does
+                is not confirmed by a source);
+              - when the macro layer reads one of these names as a macro call,
+                wherever the text comes from;
+              - when CALL EXECUTE text is refused for its %STR, %NRSTR,
+                %QUOTE, %BQUOTE, %NRBQUOTE or %UNQUOTE, with its own ERROR
+                before it is read.
+              The macro layer masks a quoted character with a marker byte
+              (0x01 to 0x08, 0x0E to 0x17); written in the program itself,
+              such a byte hides a character from the tests as quoting would,
+              and test 4 refuses any of them. So no program hides quoting
+              from the rule: the flag is set, or test 4 refuses. DOSUBL is
+              not supported by opensas (its step ERROR skips the call, below).
+           4. Where a statement starts: each text handed to the interpreter
+              before the call (a step flushed at its RUN; or QUIT;, a chunk's
+              remainder, CALL EXECUTE's text, and the text not yet run when
+              the call is reached), read from a statement start, surely ends
+              where a statement starts both as SAS reads it and as the
+              interpreter reads it (lexer.zig). Where the two readings
+              differ, or SAS's is not confirmed by a source, the text is not
+              sure. Read as sure:
+              - a `;` ends a statement outside a quoted literal (either
+                quote, a doubled quote staying inside) and a comment; the
+                literal (SAS 9.4 Language Reference: Concepts, Character
+                Constants) and the /* */ comment, which "can contain
+                semicolons or unmatched quotation marks" (SAS 9.4 Macro
+                Language: Reference, %* Macro Comment Statement,
+                Comparisons), are read as the interpreter reads them;
+              - a `*` comment statement holding no quotation mark and no /*,
+                which runs to its `;` for SAS and for the interpreter;
+              - DATALINES, CARDS or LINES (aliases: SAS 9.4 Statements:
+                Reference, DATALINES) where a statement starts in a DATA
+                step, followed by blanks or tabs and `;` and nothing more on
+                its line: the data lines run to the line that holds `;` in
+                column 1 and nothing more but blanks, tabs and a CR ("Data
+                lines cannot contain semicolons", "Use a null statement (a
+                single semicolon) to indicate the end of the input data",
+                DATALINES);
+              - DATALINES4 or CARDS4 (aliases, DATALINES4) the same way, to
+                the line that holds `;;;;` in columns 1 through 4 and nothing
+                more but blanks, tabs and a CR ("Follow the data lines with
+                four consecutive semicolons that are located in columns 1
+                through 4", DATALINES4).
+              Not sure, so the call is refused, and every later call once the
+              text was handed over:
+              - a marker byte;
+              - a literal or a comment still open; text that ends inside a
+                statement or data lines;
+              - a /* inside a /* */ comment (the interpreter ends the comment
+                at the first */; that SAS does is not confirmed);
+              - a `*` comment holding a quotation mark or /*: SAS tokenizes
+                it, so it "cannot contain semicolons or unmatched quotation
+                marks" (%* Macro Comment Statement, Comparisons) and a quoted
+                `;` does not end it; the interpreter reads it raw to its
+                first `;`;
+              - a %* comment holding a quotation mark or /*: SAS's
+                "Quotation marks within a macro comment must match" and a
+                quoted `;` does not end it (%* Macro Comment Statement); the
+                macro layer ends it at its first `;`;
+              - LINES4, PARMCARDS or PARMCARDS4 where a statement starts:
+                LINES4 is an alias of DATALINES4 for SAS, and the interpreter
+                reads no data lines after any of them;
+              - a data keyword outside a DATA step (no DATA statement since
+                the last RUN, QUIT, PROC or data lines): SAS reads data lines
+                as "the last statement in the DATA step" (DATALINES); what
+                it reads elsewhere is not confirmed;
+              - a data keyword followed by anything but blanks or tabs and
+                `;` (a comment, `=`, a line end), or by more text on its line
+                after the `;` (the interpreter ignores it; SAS is not
+                confirmed);
+              - data lines holding a quote or /* (the macro layer and the
+                program's chunker read a literal or a comment from there);
+              - an ending line not in column 1: ` ;;;;`, a tab or a CR before
+                it, ends the data for the interpreter, which trims the line,
+                but is data for SAS; ` ;` after DATALINES: SAS's data lines
+                hold no `;`, and where SAS then ends them is not confirmed;
+              - a `;;;;` elsewhere in a line of DATALINES4 or CARDS4 data, or
+                a `;` elsewhere in a line of DATALINES, CARDS or LINES data
+                (the interpreter keeps the line as data; SAS is not
+                confirmed);
+              - text after the `;` or `;;;;` that ends data lines (the
+                interpreter does not read it).
+           After a step error, the call is skipped as a step is (D-034): it
+           reads nothing and writes or replaces no data set, and the log
+           says "The SAS System stopped processing this step because of
+           errors." SAS's macro would generate DATA steps there, which
+           D-034 skips. `options nosyntaxcheck;` lets it run, as it does a
+           step.
+           The text before the call that has not run yet runs first, as at a
+           step boundary, so an unfinished step before the call ends there.
+           A refused call is one ERROR, "%XPT2LOC is supported only as the
+           first text of a line in open code, with no macro quoting before
+           it", exit 2 (D-009), after any ERROR the interpreter gave for text
+           that ran before it. The run ends there as at %ABORT in a macro:
+           the text not yet run (an unfinished step, complete statements not
+           yet handed to the interpreter) does not run, nothing after the
+           call is expanded or run, and the call reads no file and writes or
+           replaces no data set. A DATA step that queued the call by CALL
+           EXECUTE runs to its end; the text it queued does not run. The
+           setup pass runs nothing. What SAS does with each refused call is
+           not confirmed by a source.
+         - Not a call: written in the program text (not in a macro
+           statement's value) inside a single-quoted literal, a /* */ comment
+           or a %* comment, the call is not read by the macro layer; nothing
+           is read and nothing is said. SAS does not resolve a macro
+           variable reference in single quotation marks (Macro Language:
+           Reference, printed p.38); for a macro call there and in comments,
+           SAS's behaviour is not confirmed here by a source.
+         - Limits older than %XPT2LOC, of the macro layer for any macro call,
+           where a call written as the first text of a line is not resolved
+           and the interpreter reports "unexpected character '%'" (rc 1),
+           nothing read: after data lines holding an apostrophe or /* (the
+           macro layer reads a literal or a comment on from there); after the
+           word RUN or QUIT where a statement starts with no `;` before the
+           call (`run %xpt2loc(...)`: the text up to the next `;` goes to the
+           interpreter as that statement unread for macro calls, which also
+           reports the statement it ran into); and a call held in a macro
+           variable's value set by CALL SYMPUT and written as `&cv` (the value
+           is not read again for a macro call). What SAS does in each is not
+           confirmed by a source.
+         - Messages: a positional parameter is "More positional parameters
+           found than defined." (the macro processor's message as SAS logs
+           show it). The others are the smallest messages that name the
+           cause, no SAS page found showing them: a missing file "Physical
+           file does not exist, <path>", an unassigned fileref "No logical
+           assign for filename <name>.", an unassigned LIBREF= "Libref <name>
+           is not assigned.", an undeclared parameter "The keyword parameter
+           <NAME> was not defined with the macro.", a keyword given twice
+           "The keyword parameter <NAME> was given a value twice.", a
+           MEMLIST= name with an odd run of double quotes "%XPT2LOC: a MEMLIST= name holds
+           an unpaired double quote", no
+           FILESPEC= "%XPT2LOC: FILESPEC= is required". Each is rc 1.
+         - A file with no transport header creates nothing and says nothing,
+           as the macro's walk finds no header.
+         - An ERROR for a version 8 file through the engine names the file
+           and %XPT2LOC: no SAS page found shows that log.
+         %LOC2XPT is not added: the fork writes version 5 only.
+  Check: tests/corpus/xport_v8_engine_rejects.sas, xpt2loc_members.sas,
+         xpt2loc_members_blanks.sas, xpt2loc_count.sas, xpt2loc_errors.sas,
+         xpt2loc_direct.sas and xpt2loc_direct_crlf.sas (the one form),
+         xpt2loc_not_a_call.sas, xpt2loc_after_step_error.sas,
+         xpt2loc_after_step_error_nosyntaxcheck.sas, the
+         xpt2loc_gap_*.sas (one refused place each, with
+         xpt2loc_gap_pending_text.sas, xpt2loc_gap_pending_datalines.sas,
+         xpt2loc_gap_callexec_pending.sas, xpt2loc_gap_halt_sql.sas and
+         xpt2loc_gap_halt_global.sas for the text not yet run, which does
+         not run), the four xpt2loc_limit_*.sas, xport_v8_read.sas,
+         xport_v8_longmember.sas, xport_v8_text_only_blank_records.sas,
+         xport_v8_text_count_blank_records.sas, exist_xport_member.sas; the
+         D-038 unit tests in src/xpt2loc.zig, src/xport.zig and src/macro.zig;
+         a differential test of %XPT2LOC against a model of the source
+         (6,000 generated and damaged files, 0 unexplained differences);
+         generated programs that place the call in each class (must run,
+         must refuse), with no call run where it must be refused.

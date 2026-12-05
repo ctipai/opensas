@@ -1,0 +1,2 @@
+%xpt2loc(filespec="tests/corpus/includes/xpt_v5_two_members.xpt")
+alpha=0 beta=0

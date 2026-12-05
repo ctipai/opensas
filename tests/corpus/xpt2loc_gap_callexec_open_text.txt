@@ -1,0 +1,6 @@
+# corpus assertions
+words before
+log-words ERROR(expanded L1): statement x is not valid in open code (or it is used out of proper order) ERROR: %XPT2LOC is supported only as the first text of a line in open code, with no macro quoting before it
+stderr-count 1 ERROR: %XPT2LOC is supported only as the first text of a line in open code, with no macro quoting before it
+stderr-count 2 ERROR
+stderr-count 0 after

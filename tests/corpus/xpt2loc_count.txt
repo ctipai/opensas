@@ -1,0 +1,6 @@
+engine text-only n=11
+engine numeric n=1
+xpt2loc text-only n=16
+xpt2loc numeric n=1 c=a
+xpt2loc numeric n=0 c= 
+xpt2loc numeric n=3 c=c

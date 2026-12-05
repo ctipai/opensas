@@ -1,0 +1,6 @@
+# corpus assertions
+words before
+log-words WARNING: Apparent invocation of macro KSCAN not resolved. ERROR: %XPT2LOC is supported only as the first text of a line in open code, with no macro quoting before it
+stderr-count 1 ERROR: %XPT2LOC is supported only as the first text of a line in open code, with no macro quoting before it
+stderr-count 1 ERROR
+stderr-count 0 after

@@ -1,6 +1,6 @@
                           The CONTENTS Procedure
 
-Data Set Name  v8.pair
+Data Set Name  PAIR
 Label          Paired v5/v8 fixture
 Observations   3
 Variables      4

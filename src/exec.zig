@@ -6305,6 +6305,7 @@ pub const Executor = struct {
                 // Deliberately left out of GH#13's scope; see also the
                 // residual-trigger guard below, which catches the same shape
                 // when a MACRO generates the %NRSTR instead of the caller.
+                macro.noteQuoting(); // SAS would run that quoting here (D-038)
                 return failGap(self.diags, "CALL EXECUTE with macro-quoting functions (%nrstr/%str/…) is not supported", .{});
             }
             // GH#13 GAP-callexecutemacro: macro-process at CALL time (p.123).

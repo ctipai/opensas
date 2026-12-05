@@ -1,0 +1,6 @@
+after a step: alpha=1 beta=1
+after a semicolon: alpha=1 beta=1
+after datalines: id=a01
+after datalines: alpha=1 beta=1
+after cards4: id=a01
+after cards4: alpha=1 beta=1

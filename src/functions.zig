@@ -920,7 +920,11 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
     }
     if (eqi(name, "resolve")) { // resolve &macro-var references in the argument text
         if (args.len != 1) return badArity(ev, name, "1", args.len);
-        return .{ .str = try resolveMacros(ev, try toStr(ev, args[0])) };
+        const text = try toStr(ev, args[0]);
+        // SAS's RESOLVE runs macro quoting in its argument; this one does not
+        // run macro calls: no later %XPT2LOC runs (D-038)
+        @import("macro.zig").noteQuotingText(text);
+        return .{ .str = try resolveMacros(ev, text) };
     }
     if (eqi(name, "modexist")) { // MODEXIST: no external module system → never exists
         if (args.len < 1) return badArity(ev, name, "1 or more", args.len);

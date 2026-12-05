@@ -187,8 +187,9 @@ and informats, `PERCENT`, and user formats through `PROC FORMAT`.
 REPORT, TABULATE, SQL, DATASETS, COMPARE, CONTENTS, FORMAT, IMPORT and EXPORT
 (CSV, delimited, XLSX), DELETE.
 
-**Dataset I/O.** Read and write `.sas7bdat` and XPORT `.xpt`, plus CSV-backed
-libraries.
+**Dataset I/O.** Read and write `.sas7bdat` and XPORT `.xpt` (version 5 through
+the XPORT engine; version 5 and 8 read with the `%XPT2LOC` autocall macro), plus
+CSV-backed libraries.
 
 The grammar is catalogued production by production in
 [`docs/sas9.4.ebnf`](docs/sas9.4.ebnf), with an `(* opensas *)` mark on each

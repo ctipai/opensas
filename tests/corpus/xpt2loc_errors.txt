@@ -1,0 +1,11 @@
+# corpus assertions
+words pair=0
+stderr-count 1 ERROR: Physical file does not exist, tests/corpus/includes/no_such_transport.xpt
+stderr-count 1 ERROR: No logical assign for filename nosuchfr.
+stderr-count 1 ERROR: Libref nolib is not assigned.
+stderr-count 1 ERROR: The keyword parameter FORMAT was not defined with the macro.
+stderr-count 1 ERROR: More positional parameters found than defined.
+stderr-count 1 ERROR: The keyword parameter FILESPEC was given a value twice.
+stderr-count 1 ERROR: %XPT2LOC: a MEMLIST= name holds an unpaired double quote
+stderr-count 1 ERROR: %XPT2LOC: FILESPEC= is required
+stderr-count 8 ERROR

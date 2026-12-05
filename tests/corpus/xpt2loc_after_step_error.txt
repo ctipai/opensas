@@ -1,0 +1,4 @@
+# corpus assertions
+log-words after: alpha=1 after: x=2 ERROR: File nosuch.nothere does not exist NOTE: The SAS System stopped processing this step because of errors. NOTE: The SAS System stopped processing this step because of errors.
+stderr-count 2 NOTE: The SAS System stopped processing this step because of errors.
+stderr-count 1 ERROR

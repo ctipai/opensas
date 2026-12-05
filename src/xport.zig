@@ -27,8 +27,9 @@
 //! 32-char member name in the first descriptor record, the full variable name
 //! at NAMESTR 88..120 (label length at 120..122), an optional LABELV8/LABELV9
 //! section after the NAMESTRs for labels over 40 and names/formats over 8, and
-//! the observation count in the OBSV8 header. `read` takes both; `write` still
-//! emits v5.
+//! the observation count in the OBSV8 header. `read` (the XPORT engine) takes
+//! v5 only and refuses v8 (D-038); `xpt2loc.zig` (%XPT2LOC) reads both;
+//! `write` emits v5.
 
 const std = @import("std");
 const Dataset = @import("dataset.zig").Dataset;
@@ -53,8 +54,22 @@ const Var = struct {
 /// ERROR is reported first) — main's write path switches on exactly these two.
 pub const Error = error{ NotXport, OutOfMemory };
 
-/// Parse an XPORT v5 or v8 file into a Dataset named `name` (its first member).
-pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Dataset {
+/// `read` refuses a version 8 file: the XPORT engine reads version 5 only
+/// (D-038). %XPT2LOC reads both (`xpt2loc.zig`).
+pub const ReadError = Error || error{Version8};
+
+/// Whether `bytes` start with the version 8 LIBRARY header (`LIBV8`).
+pub fn isV8(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, "HEADER RECORD*******LIBV8   HEADER");
+}
+
+/// The XPORT engine: parse an XPORT v5 file into a Dataset named `name` (its
+/// first member). A version 8 file is error.Version8 (D-038): TS-140 v8, "the
+/// header records for Version 8-style transport files are all different from
+/// their Version 6 counterparts in order to ensure that the files are rejected
+/// by the XPORT engine and recognized differently by the %XPT2LOC macro".
+pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) ReadError!*Dataset {
+    if (isV8(bytes)) return error.Version8;
     if (bytes.len < 640) return error.NotXport;
     // The LIBRARY header names the version: `LIBRARY ` (v5) or `LIBV8   ` (v8,
     // also what SAS 9 writes with the %LOC2XPT/XPORT V8 engine). Every later
@@ -572,6 +587,15 @@ fn allBlank(rec: []const u8) bool {
 /// IBM System/360 hex float (8 bytes, big-endian) → f64: sign · mantissa/2^56 ·
 /// 16^(exp−64). A missing indicator (`.`/`_`/`A`-`Z`) in byte 0 with a zero
 /// mantissa is a SAS missing; all-zero bytes are 0.
+/// A numeric field of 1 to 8 bytes as its value: the bytes a short numeric
+/// keeps are the high-order ones, so it is zero-filled to 8 (%XPT2LOC reads
+/// its numbers with this too).
+pub fn numberField(field: []const u8) Value {
+    var f8 = [_]u8{0} ** 8;
+    @memcpy(f8[0..field.len], field);
+    return ibmToValue(&f8);
+}
+
 fn ibmToValue(f: *const [8]u8) Value {
     var rest_zero = true;
     for (f[1..8]) |b| {
@@ -937,62 +961,6 @@ test "XPORT round-trip keeps the data set label; over 40 chars warns and truncat
     try t.expect(diags.list.items.len == 1);
 }
 
-/// Re-frame a v5 `write` as v8: rename the five section headers and, when
-/// `labels` is given, insert it (a LABELV8/LABELV9 section, already padded to
-/// 80) right before the OBS header. Test-only: the writer emits v5.
-fn asV8(a: std.mem.Allocator, v5: []const u8, labels: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var p: usize = 0;
-    while (p < v5.len) : (p += 80) {
-        var rec: [80]u8 = undefined;
-        @memcpy(&rec, v5[p .. p + 80]);
-        if (std.mem.startsWith(u8, &rec, "HEADER RECORD*******")) {
-            const pairs = [_][2][]const u8{ .{ "LIBRARY ", "LIBV8   " }, .{ "MEMBER  ", "MEMBV8  " }, .{ "DSCRPTR ", "DSCPTV8 " }, .{ "NAMESTR ", "NAMSTV8 " }, .{ "OBS     ", "OBSV8   " } };
-            for (pairs) |pr| if (std.mem.eql(u8, rec[20..28], pr[0])) {
-                @memcpy(rec[20..28], pr[1]);
-                if (std.mem.eql(u8, pr[0], "OBS     ")) try out.appendSlice(a, labels);
-            };
-        }
-        try out.appendSlice(a, &rec);
-    }
-    return out.items;
-}
-
-test "XPORT v8 read: LABELV9 restores a long name, a label over 40 and long format names" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var ds = Dataset.init(a, "lv9");
-    _ = try ds.addColumn("short", .num);
-    try ds.appendRow(&.{.{ .num = 3.5 }});
-    try ds.appendRow(&.{.{ .num = -1 }});
-    const v5 = try write(a, &ds);
-
-    // One LABELV9 record (TS-140 v8 notes): var 1, name 18, label 50, format
-    // 11, informat 10 — then the four texts, padded to 80.
-    const name = "A_NAME_OVER_EIGHT_";
-    const label = "L" ** 50;
-    const fmt = "E8601DTFMT_";
-    const ifmt = "ANYDTDTM_X";
-    var sec: std.ArrayList(u8) = .empty;
-    try sec.appendSlice(a, "HEADER RECORD*******LABELV9 HEADER RECORD!!!!!!!1" ++ " " ** 31);
-    for ([_]u16{ 1, name.len, label.len, fmt.len, ifmt.len }) |v| try sec.appendSlice(a, &.{ @intCast(v >> 8), @truncate(v) });
-    try sec.appendSlice(a, name ++ label ++ fmt ++ ifmt);
-    while (sec.items.len % 80 != 0) try sec.append(a, ' ');
-
-    const back = try read(a, try asV8(a, v5, sec.items), "lv9");
-    const c = back.columns.items[0];
-    try t.expectEqualStrings(name, c.name);
-    try t.expectEqualStrings(label, c.label.?);
-    try t.expect(std.mem.startsWith(u8, c.format.?, fmt));
-    try t.expect(std.mem.startsWith(u8, c.informat.?, ifmt));
-    // The OBSV8 count is zeros here (the v5 writer's header), so the reader
-    // falls back to the v5 scan and still returns both rows.
-    try t.expectEqual(@as(usize, 2), back.rows.items.len);
-    try t.expectEqual(@as(f64, 3.5), back.rows.items[0][0].num);
-}
 
 /// A text-only member (a $4, b $6: 10-byte records) whose rows are `pat`,
 /// one letter a row: 'x' a row with values, '_' an all-blank row.
@@ -1030,8 +998,6 @@ test "XPORT read (D-037): a text-only member keeps its blank records at the star
         var ds = try textOnly(a, c[0]);
         const v5 = try write(a, &ds);
         try t.expectEqualStrings(c[1], try rowNames(a, try read(a, v5, "txt")));
-        // v8 with a zero OBSV8 count reads by the same rule
-        try t.expectEqualStrings(c[1], try rowNames(a, try read(a, try asV8(a, v5, ""), "txt")));
     }
 }
 
@@ -1104,18 +1070,6 @@ test "XPORT read (D-037): padding and short records: 79 bytes of padding, and a 
     try t.expectEqual(@as(usize, 27), (try read(a, try write(a, &odd2), "odd")).rows.items.len);
 }
 
-test "XPORT v8 read (D-037): a stated count keeps a text-only member's closing blank records" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var ds = try textOnly(a, "xx" ++ "_" ** 22); // 24 records, 240 bytes
-    const v8 = try asV8(a, try write(a, &ds), "");
-    const obs_hdr = std.mem.indexOf(u8, v8, "HEADER RECORD*******OBSV8   ").?;
-    @memcpy(v8[obs_hdr + 48 .. obs_hdr + 80], "             24                 ");
-    try t.expectEqualStrings("r1,r2," ++ "_," ** 22, try rowNames(a, try read(a, v8, "txt")));
-}
-
 test "XPORT read (D-037): bytes after a member read as before D-037; a member of the one class reads its records" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1168,59 +1122,6 @@ test "XPORT read (D-037): bytes after a member read as before D-037; a member of
     try t.expectEqual(@as(usize, 2), (try read(a, num80, "num")).rows.items.len);
 }
 
-test "XPORT v8 read: a stated OBSV8 count is exact, and a short file is LOUD" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var ds = Dataset.init(a, "cnt");
-    _ = try ds.addColumn("x", .num);
-    for (0..3) |i| try ds.appendRow(&.{.{ .num = @floatFromInt(i + 1) }});
-    const v8 = try asV8(a, try write(a, &ds), "");
-    // stamp "3" into the OBSV8 header's count field (bytes 48..80)
-    const obs_hdr = std.mem.indexOf(u8, v8, "HEADER RECORD*******OBSV8   ").?;
-    @memcpy(v8[obs_hdr + 48 .. obs_hdr + 80], "              3                 ");
-    const back = try read(a, v8, "cnt");
-    try t.expectEqual(@as(usize, 3), back.rows.items.len);
-    // A count the bytes cannot hold is a damaged file, never fewer rows. An
-    // overstated count that still fits inside the final 80-byte padding is
-    // not detectable from the bytes.
-    @memcpy(v8[obs_hdr + 48 .. obs_hdr + 80], "            100                 ");
-    try t.expectError(error.NotXport, read(a, v8, "cnt"));
-}
-
-test "XPORT v8 read: a file cut anywhere in its headers, NAMESTRs or LABELV8 is NotXport, never an out-of-bounds read" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var ds = Dataset.init(a, "cut");
-    _ = try ds.addColumn("x", .num);
-    _ = try ds.addColumn("c", .char);
-    try ds.appendRow(&.{ .{ .num = 1 }, .{ .str = "ab" } });
-    const label = "M" ** 60;
-    var sec: std.ArrayList(u8) = .empty;
-    try sec.appendSlice(a, "HEADER RECORD*******LABELV8 HEADER RECORD!!!!!!!1" ++ " " ** 31);
-    for ([_]u16{ 1, 10, label.len }) |v| try sec.appendSlice(a, &.{ @intCast(v >> 8), @truncate(v) });
-    try sec.appendSlice(a, "LONG_NAME_" ++ label);
-    while (sec.items.len % 80 != 0) try sec.append(a, ' ');
-    const full = try asV8(a, try write(a, &ds), sec.items);
-    _ = try read(a, full, "cut"); // the uncut file reads
-
-    const ns_hdr = std.mem.indexOf(u8, full, "HEADER RECORD*******NAMSTV8 ").?;
-    const lab_hdr = std.mem.indexOf(u8, full, "HEADER RECORD*******LABELV8 ").?;
-    const obs_hdr = std.mem.indexOf(u8, full, "HEADER RECORD*******OBSV8   ").?;
-    // every cut from the NAMSTV8 header to the end of the OBSV8 header: the
-    // NAMSTV8 header, both NAMESTRs, their padding, the LABELV8 header, its
-    // record and padding, and every length 0..79 into the final header record
-    var cut = ns_hdr;
-    while (cut < obs_hdr + 80) : (cut += 1)
-        try t.expectError(error.NotXport, read(a, full[0..cut], "cut"));
-    try t.expect(lab_hdr > ns_hdr and obs_hdr > lab_hdr); // the sweep spans all three
-}
-
 test "XPORT read: a short numeric (LENGTH 3) keeps its high-order bytes; length 0 or over 8 is NotXport" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1250,4 +1151,19 @@ test "XPORT read: a short numeric (LENGTH 3) keeps its high-order bytes; length 
     try t.expectError(error.NotXport, read(a, out.items, "sn"));
     out.items[640 + 5] = 0; // nor a 0-byte one
     try t.expectError(error.NotXport, read(a, out.items, "sn"));
+}
+
+test "XPORT engine (D-038): a version 8 file is error.Version8, a version 5 file reads as before" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = try textOnly(a, "xx");
+    const v5 = try write(a, &ds);
+    try t.expectEqualStrings("r1,r2,", try rowNames(a, try read(a, v5, "txt")));
+    const v8 = try a.dupe(u8, v5);
+    @memcpy(v8[20..28], "LIBV8   ");
+    try t.expectError(error.Version8, read(a, v8, "txt"));
+    // the header alone decides it, also on a file cut short
+    try t.expectError(error.Version8, read(a, v8[0..80], "txt"));
 }
