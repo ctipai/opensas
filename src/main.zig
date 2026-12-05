@@ -396,6 +396,7 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     var session = sas.macro.Session.init(a, diags);
     session.setFilerefResolver(findFileref);
     session.setFilerefBinder(registerFilerefReadTime);
+    session.setProgram(src); // the chunks below are its slices (D-038)
     sas.macro.setXpt2loc(runXpt2loc);
     defer sas.macro.setXpt2loc(null);
     // GH#13 GAP-callexecutemacro: publish the run's Session to the macro layer

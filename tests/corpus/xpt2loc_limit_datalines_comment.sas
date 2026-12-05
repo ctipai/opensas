@@ -1,6 +1,6 @@
 /* A limit (D-038), older than %XPT2LOC: after data lines that hold a slash
    and a star, the macro processor reads a comment to the next star and
-   slash, so a call written directly where a statement starts is not
+   slash, so a call written as the first text of a line is not
    resolved, and the interpreter reports the % character. Nothing is read.
    The transport file (ALPHA, x=1, made-up data) is made here, so a call
    that ran would make WORK.ALPHA.

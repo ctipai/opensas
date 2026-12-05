@@ -1,8 +1,7 @@
 /* %XPT2LOC (D-038) after a RUN; line inside CARDS4 data is refused. The
    program is cut into chunks at that RUN; (a reader that does not know the
    data), so the text before the call ends inside data lines: a cut the
-   reading cannot vouch for, after which no call is taken as written where
-   a statement starts. The interpreter reports the cut data first.
+   reading cannot vouch for, after which no call runs. The interpreter reports the cut data first.
    The transport file (ALPHA, x=1, made-up data) is made here, so a call
    that ran would make WORK.ALPHA.
    expect-rc: 2 */

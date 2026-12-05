@@ -1,4 +1,4 @@
-/* %XPT2LOC (D-038) where a statement starts in a program whose lines end
+/* %XPT2LOC (D-038) as the first text of a line in a program whose lines end
    with a carriage return and a line feed: both are blanks, and data lines
    end at a line that starts with a semicolon before its CR. Each call reads
    both members of a made-up version 5 file (ALPHA: id a01 and a02; BETA).

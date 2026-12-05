@@ -1,6 +1,6 @@
-/* A refused %XPT2LOC (D-038) ends the run: the whole steps before it run,
-   but complete PROC SQL statements of an unfinished step do not (SAS would
-   run the SELECT at once and print it).
+/* A refused %XPT2LOC (D-038) ends the run: the text not yet run when it is
+   refused does not run, here complete PROC SQL statements of an unfinished
+   step (SAS would run the SELECT at once and print it).
    The transport file (ALPHA, x=1, made-up data) is made here, so a call
    that ran would make WORK.ALPHA.
    expect-rc: 2 */

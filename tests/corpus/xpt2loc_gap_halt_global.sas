@@ -1,5 +1,5 @@
-/* A refused %XPT2LOC (D-038) ends the run: complete global statements after
-   the last whole step (LIBNAME, TITLE) are not run either.
+/* A refused %XPT2LOC (D-038) ends the run: the text not yet run when it is
+   refused, here complete global statements (LIBNAME, TITLE), does not run.
    The transport file (ALPHA, x=1, made-up data) is made here, so a call
    that ran would make WORK.ALPHA.
    expect-rc: 2 */

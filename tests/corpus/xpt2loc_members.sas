@@ -8,7 +8,9 @@
    emptied first so that a former run's data sets cannot pass the check.
    An empty MEMLIST= reads no member and says nothing: the macro's $MEMWANT
    step then writes only start=' ' (its implicit OUTPUT). A %STR blank is a
-   blank, as %QSUBSTR's quoted blank is to the macro's %TRIM. A doubled
+   blank, as %QSUBSTR's quoted blank is to the macro's %TRIM; that call is
+   the last, as no call runs after macro quoting (xpt2loc_members_blanks.sas
+   has the other). A doubled
    double quote in a quoted name is one double quote in the string the macro
    writes (start=upcase(left("alpha""")), so ALPHA" is no member, and no
    error.
@@ -24,12 +26,6 @@ data _null_; set alpha; put id= x=; run;
 proc datasets lib=work kill nolist; quit;
 %xpt2loc(memlist=, filespec=tf)
 data _null_; put "empty memlist: alpha=%sysfunc(exist(work.alpha)) beta=%sysfunc(exist(work.beta))"; run;
-%xpt2loc(memlist=%str(alpha beta), filespec=tf)
-data _null_; put "masked blank: alpha=%sysfunc(exist(work.alpha)) beta=%sysfunc(exist(work.beta))"; run;
-proc datasets lib=work kill nolist; quit;
-%xpt2loc(memlist=%str(  alpha  ), filespec=tf)
-data _null_; put "masked blanks around: alpha=%sysfunc(exist(work.alpha)) beta=%sysfunc(exist(work.beta))"; run;
-proc datasets lib=work kill nolist; quit;
 %xpt2loc(memlist='alpha""' beta, filespec=tf)
 data _null_; put "doubled quote: alpha=%sysfunc(exist(work.alpha)) beta=%sysfunc(exist(work.beta))"; run;
 proc datasets lib=work kill nolist; quit;
@@ -39,3 +35,6 @@ data _null_; put "before: keep.alpha=%sysfunc(exist(keep.alpha)) keep.beta=%sysf
 %xpt2loc(libref=keep, filespec='tests/corpus/includes/xpt_v5_two_members.xpt')
 data _null_; put "into keep: work.alpha=%sysfunc(exist(work.alpha)) work.beta=%sysfunc(exist(work.beta))"; run;
 data _null_; set keep.alpha keep.beta; put id= name=; run;
+proc datasets lib=work kill nolist; quit;
+%xpt2loc(memlist=%str(alpha beta), filespec=tf)
+data _null_; put "masked blank: alpha=%sysfunc(exist(work.alpha)) beta=%sysfunc(exist(work.beta))"; run;

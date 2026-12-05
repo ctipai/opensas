@@ -1,6 +1,6 @@
 /* A limit (D-038), older than %XPT2LOC: after data lines that hold an
    apostrophe, the macro processor reads a literal to the next apostrophe,
-   so a call written directly where a statement starts is not resolved, and
+   so a call written as the first text of a line is not resolved, and
    the interpreter reports the % character. Nothing is read.
    The transport file (ALPHA, x=1, made-up data) is made here, so a call
    that ran would make WORK.ALPHA.

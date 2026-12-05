@@ -1,7 +1,7 @@
 # corpus assertions
 words before
-log-words ERROR(expanded L4): expected ';' terminating datalines ERROR: %XPT2LOC is supported only directly where a statement starts, in open code or in a macro's text
+log-words ERROR(expanded L4): expected ';' terminating datalines ERROR: %XPT2LOC is supported only as the first text of a line in open code, with no macro quoting before it
 stderr-count 2 ERROR
-stderr-count 1 ERROR: %XPT2LOC is supported only directly where a statement starts, in open code or in a macro's text
+stderr-count 1 ERROR: %XPT2LOC is supported only as the first text of a line in open code, with no macro quoting before it
 stderr-count 0 after
 stdout-count 0 alpha=
