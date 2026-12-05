@@ -1175,6 +1175,12 @@ fn reportXportV8(diags: *sas.diag.Diagnostics, line: usize, path: []const u8) !v
 fn runXpt2loc(ctx_ptr: *anyopaque, args: sas.macro.Xpt2locArgs) std.mem.Allocator.Error!void {
     const ctx: *StepCtx = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.ended) return;
+    // After a step error, SAS's macro would generate DATA steps here, which
+    // D-034 skips: the call is skipped as a step is (D-038).
+    if (ctx.diags.hasStepErrors() and ctx.diags.syntax_check) {
+        try ctx.diags.note(0, step_halt_note, .{});
+        return;
+    }
     const a = ctx.a;
     const fs = args.filespec;
     if (fs.len == 0) {

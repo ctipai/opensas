@@ -1,7 +1,7 @@
-/* %XPT2LOC (D-038) after an earlier call whose MEMLIST= holds %STR: the first
-   call reads ALPHA, the second is refused. The run ends at the call: nothing
-   after it runs. The transport file (ALPHA, x=1, made-up data) is made here,
-   so a call that ran would make WORK.ALPHA.
+/* %XPT2LOC (D-038) after an earlier call whose MEMLIST= holds % STR: the
+   first call reads ALPHA, the second is refused. The run ends at the call:
+   nothing after it runs. The transport file (ALPHA, x=1, made-up data) is
+   made here, so a call that ran would make WORK.ALPHA.
    expect-rc: 2 */
 data alpha; x=1; run;
 libname out xport "alpha.xpt";

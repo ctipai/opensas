@@ -320,12 +320,14 @@ const State = struct {
     /// reading (Session.expandExec): a call runs only from that text itself.
     program: []const u8 = "",
     open_src: []const u8 = "",
-    /// A quoting function (isQuotingName) has run, anywhere: no later
-    /// %XPT2LOC runs.
+    /// A quoting function (isQuotingName) has run, anywhere, or its name was
+    /// read after a `%` in text that reached the macro layer (namesQuoting):
+    /// no later %XPT2LOC runs.
     quoted: bool = false,
     /// Text already handed to the interpreter (a flushed step, a chunk's
     /// remainder, CALL EXECUTE's text) did not surely end where a statement
-    /// starts (endsAtStatementStart): no later %XPT2LOC runs.
+    /// starts (endsAtStatementStart), or a %* comment held a quotation mark
+    /// or `/*`: no later %XPT2LOC runs.
     prog_unsure: bool = false,
     /// A refused %XPT2LOC ended the run (D-038): like `aborting`, and the
     /// text not yet run when it was refused does not run.
@@ -851,6 +853,7 @@ pub fn expandForExecute(text: []const u8) Error!?[]const u8 {
         st.returning = saved_returning or st.xpt2loc_halt;
         st.goto_target = saved_goto;
     }
+    if (namesQuoting(text)) st.quoted = true; // D-038
     var out: std.ArrayList(u8) = .empty;
     try process(st, text, &out);
     if (st.xpt2loc_halt) return ""; // a refused %XPT2LOC ended the run (D-038)
@@ -1283,6 +1286,9 @@ fn process(st: *State, src: []const u8, out: *std.ArrayList(u8)) Error!void {
             // lexer (BUG-barepct: a real utility macro's `%** … ** ;` → LexError).
             var e = i + 2;
             while (e < src.len and src[e] != ';') e += 1;
+            // SAS reads quotation marks in it (a quoted `;` does not end it);
+            // this reads none: unsure for a later %XPT2LOC (D-038)
+            if (std.mem.indexOfAny(u8, src[i + 2 .. e], "'\"") != null or std.mem.indexOf(u8, src[i + 2 .. e], "/*") != null) st.prog_unsure = true;
             i = if (e < src.len) e + 1 else e;
         } else if (c == '%' and i + 1 < src.len and isNameStart(src[i + 1])) {
             i = try handlePercent(st, src, i, out);
@@ -1543,9 +1549,9 @@ fn stmtBoundary(emitted: []const u8) bool {
 /// %XPT2LOC runs in one form only (D-038): written as the first text of a
 /// line of the program's own text, read by the top-level scan (open code:
 /// not a macro's text, an %INCLUDE file, a value, a re-scan or CALL
-/// EXECUTE's text), after no macro quoting function has run (State.quoted),
-/// where the text handed to the interpreter so far surely ends where a
-/// statement starts. Every other call is refused. Each test fails closed:
+/// EXECUTE's text), after no macro quoting function has run or been named
+/// (State.quoted, and the program text before it), where the text handed
+/// to the interpreter so far surely ends where a statement starts. Every other call is refused. Each test fails closed:
 /// what it cannot vouch for refuses the call.
 fn xpt2locMayRun(st: *const State, src: []const u8, at: usize, pending: []const u8) bool {
     if (st.quoted or st.prog_unsure) return false;
@@ -1553,35 +1559,64 @@ fn xpt2locMayRun(st: *const State, src: []const u8, at: usize, pending: []const 
     const base = @intFromPtr(src.ptr) -% @intFromPtr(st.program.ptr);
     if (base > st.program.len or at > st.program.len - base) return false;
     const before = st.program[0 .. base + at];
+    if (namesQuoting(before) or namesQuoting(pending)) return false;
     const line_start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |n| n + 1 else 0;
     for (before[line_start..]) |c| if (c != ' ' and c != '\t') return false;
     return endsAtStatementStart(pending);
 }
 
-/// The macro quoting functions (D-038): those that mask text, the Q forms
-/// of the macro functions, and %UNQUOTE. Once one has run, anywhere (in the
-/// program, an %INCLUDE file, an autocall member, a macro's text, a value,
-/// CALL EXECUTE's text), no later %XPT2LOC runs (State.quoted).
+/// The macro quoting functions (D-038): those that mask text, the Q and QK
+/// forms of the macro functions, and %UNQUOTE. Once one has run, or its name
+/// has been read after a `%` in any text that reached the macro layer (run
+/// or not), no later %XPT2LOC runs (State.quoted).
 fn isQuotingName(word: []const u8) bool {
-    const names = .{ "str", "nrstr", "quote", "nrquote", "bquote", "nrbquote", "superq", "unquote", "qscan", "qsubstr", "qupcase", "qlowcase", "qleft", "qtrim", "qcmpres", "qsysfunc" };
+    const names = .{ "str", "nrstr", "quote", "nrquote", "bquote", "nrbquote", "superq", "unquote", "qscan", "qsubstr", "qupcase", "qlowcase", "qleft", "qtrim", "qcmpres", "qsysfunc", "qkscan", "qksubstr", "qkupcase", "qklowcase", "qkleft", "qktrim", "qkcmpres" };
     inline for (names) |n| if (eqi(word, n)) return true;
     return false;
+}
+
+/// `text` names a quoting function after a `%`, any case, wherever it
+/// stands: in a comment, a literal, a macro not called, an argument (D-038).
+fn namesQuoting(text: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, i, '%')) |p| {
+        var e = p + 1;
+        while (e < text.len and isNameChar(text[e])) e += 1;
+        if (isQuotingName(text[p + 1 .. e])) return true;
+        i = p + 1;
+    }
+    return false;
+}
+
+/// Text that reached the macro layer, or that SAS's would read (a RESOLVE
+/// argument), names a quoting function: no later %XPT2LOC runs (D-038).
+pub fn noteQuotingText(text: []const u8) void {
+    if (g_session) |s| {
+        if (namesQuoting(text)) s.st.quoted = true;
+    }
 }
 
 /// Read `text`, handed to the interpreter now (D-038).
 fn handOff(st: *State, text: []const u8) void {
     if (!endsAtStatementStart(text)) st.prog_unsure = true;
+    if (namesQuoting(text)) st.quoted = true;
 }
 
-/// `s`, read from a statement start as the interpreter reads it (lexer.zig),
-/// surely ends where a statement starts: not inside a quoted literal, a
-/// `/* */` comment, a statement or data lines. Fails closed: false for a
-/// quoting sentinel byte anywhere (the interpreter reads it unmasked), and
-/// for data lines read otherwise by SAS, the interpreter or the macro layer
-/// (dataLinesEnd).
+/// `s`, read from a statement start, surely ends where a statement starts,
+/// for SAS and for the interpreter (lexer.zig) alike: not inside a quoted
+/// literal, a comment, a statement or data lines. Where the two readings
+/// differ, or SAS's is not confirmed by a source, it fails closed (D-038):
+/// false for a quoting sentinel byte anywhere (the interpreter reads it
+/// unmasked); a `/*` inside a `/* */` comment; a `*` comment holding a
+/// quotation mark or `/*` (SAS tokenizes it, the interpreter reads it raw to
+/// its first `;`); LINES4, PARMCARDS and PARMCARDS4 (data for SAS, not for
+/// the interpreter); a data keyword outside a DATA step (SAS reads data
+/// lines as the DATA step's last statement); and data lines read otherwise
+/// by SAS, the interpreter or the macro layer (dataLinesEnd).
 fn endsAtStatementStart(s: []const u8) bool {
     for (s) |c| if (isSentinel(c)) return false;
     var at_start = true;
+    var in_data_step = false;
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
@@ -1590,12 +1625,19 @@ fn endsAtStatementStart(s: []const u8) bool {
             i = (std.mem.indexOfScalarPos(u8, s, i + 1, c) orelse s.len) + 1;
             at_start = false;
         } else if (c == '/' and i + 1 < s.len and s[i + 1] == '*') {
-            i = (std.mem.indexOfPos(u8, s, i + 2, "*/") orelse return false) + 2;
+            const close = std.mem.indexOfPos(u8, s, i + 2, "*/") orelse return false;
+            if (std.mem.indexOf(u8, s[i + 2 .. close], "/*") != null) return false; // nested: not confirmed
+            i = close + 2;
         } else if (c == ';') {
             at_start = true;
             i += 1;
         } else if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
             i += 1;
+        } else if (at_start and c == '*') {
+            const semi = std.mem.indexOfScalarPos(u8, s, i + 1, ';') orelse return false;
+            const body = s[i + 1 .. semi];
+            if (std.mem.indexOfAny(u8, body, "'\"") != null or std.mem.indexOf(u8, body, "/*") != null) return false;
+            i = semi + 1;
         } else if (at_start and isNameStart(c)) {
             var e = i;
             while (e < s.len and isNameChar(s[e])) e += 1;
@@ -1605,8 +1647,14 @@ fn endsAtStatementStart(s: []const u8) bool {
             if (eqi(w, "lines4") or eqi(w, "parmcards") or eqi(w, "parmcards4")) return false; // data for SAS, not for the interpreter
             const four = eqi(w, "datalines4") or eqi(w, "cards4");
             if (four or eqi(w, "datalines") or eqi(w, "cards") or eqi(w, "lines")) {
+                if (!in_data_step) return false;
                 i = dataLinesEnd(s, e, four) orelse return false;
                 at_start = true;
+                in_data_step = false; // the DATA step's last statement
+            } else if (eqi(w, "data")) {
+                in_data_step = true;
+            } else if (eqi(w, "proc") or eqi(w, "run") or eqi(w, "quit")) {
+                in_data_step = false;
             }
         } else {
             at_start = false;
@@ -1619,10 +1667,14 @@ fn endsAtStatementStart(s: []const u8) bool {
 /// After a data keyword at a statement start (`from` is past the word): the
 /// offset past the line that ends its data lines, or null where the reading
 /// is unsure. Sure only for the keyword, blanks or tabs, `;` and nothing
-/// more on its line; data lines holding no quote, no `/*` (the macro layer
-/// and the chunker read a literal or a comment there) and, for the one-`;`
-/// forms, no `;` (SAS leaves data with semicolons to the 4 forms); and an
-/// ending line of blanks, tabs or CRs, `;` (`;;;;`) and nothing more.
+/// more on its line; data lines holding no quote and no `/*` (the macro
+/// layer and the chunker read a literal or a comment there); and an ending
+/// line that starts in column 1 with `;` (`;;;;` in columns 1 through 4 for
+/// DATALINES4 and CARDS4: SAS 9.4 Statements: Reference, DATALINES4) and
+/// holds nothing more but blanks, tabs and a CR. A `;;;;` elsewhere in a
+/// line of the 4 forms ends the data for the interpreter (it trims the line)
+/// but not for SAS; a `;` elsewhere in a line of the one-`;` forms: SAS's
+/// data lines hold none, and where SAS ends them then is not confirmed.
 fn dataLinesEnd(s: []const u8, from: usize, four: bool) ?usize {
     var i = from;
     while (i < s.len and (s[i] == ' ' or s[i] == '\t')) i += 1;
@@ -1632,13 +1684,13 @@ fn dataLinesEnd(s: []const u8, from: usize, four: bool) ?usize {
     const mark: []const u8 = if (four) ";;;;" else ";";
     while (nl < s.len) {
         const le = std.mem.indexOfScalarPos(u8, s, nl + 1, '\n') orelse s.len;
-        const line = std.mem.trimStart(u8, s[nl + 1 .. le], " \t\r");
+        const line = s[nl + 1 .. le];
         if (std.mem.startsWith(u8, line, mark)) {
             if (std.mem.trim(u8, line[mark.len..], " \t\r").len > 0) return null;
             return @min(le + 1, s.len);
         }
+        if (std.mem.indexOf(u8, line, mark) != null) return null;
         if (std.mem.indexOfAny(u8, line, "'\"") != null or std.mem.indexOf(u8, line, "/*") != null) return null;
-        if (!four and std.mem.indexOfScalar(u8, line, ';') != null) return null;
         nl = le;
     }
     return null;
@@ -2313,6 +2365,7 @@ fn tryAutocall(st: *State, word: []const u8) Error!bool {
         }
     }
     if (text == null) return false; // no file in any casing → caller warn-skips
+    if (namesQuoting(text.?)) st.quoted = true; // D-038
     // Compile into a scratch buffer (discarded): the side effect is the macro
     // definition landing in st.macros. process() only surfaces allocator errors,
     // so a malformed macro file cannot crash here — it just leaves the macro
@@ -2367,6 +2420,7 @@ fn handleInclude(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u
         if (st.fileref_fn) |resolve| path = resolve(path) orelse path;
     }
     if (readFileText(st.a, path)) |text| {
+        if (namesQuoting(text)) st.quoted = true; // D-038
         try process(st, text, out); // splice + expand the included source in place
     } else {
         // Missing %include is a hard ERROR in SAS 9.4 (F5): silently continuing on
@@ -8268,21 +8322,42 @@ test "%XPT2LOC (D-038): the text handed to the interpreter surely ends where a s
     try t.expect(at("x=1; /* don't; */")); // a quote inside a comment
     try t.expect(!at("x=1; /* open ;"));
     try t.expect(!at("/* a;"));
+    try t.expect(!at("x=1; /* a /* b */")); // nested: not confirmed
     try t.expect(at("* a comment; "));
+    try t.expect(at("x=1;\n  * a comment;"));
     try t.expect(!at("* a comment "));
+    // a `*` comment holding a quotation mark or `/*`: SAS tokenizes it, the
+    // interpreter reads it raw to its first `;`
+    try t.expect(!at("* it's;"));
+    try t.expect(!at("x=1; * say \"a;b\";"));
+    try t.expect(!at("* a /* b;"));
     try t.expect(!at("x = 2 * 3 "));
     // a quoting sentinel anywhere: the interpreter reads it unmasked
     try t.expect(!at("x=1;\x14"));
     try t.expect(!at("title '\x07';"));
     try t.expect(!at("/\x07 ; */"));
-    // data lines end at the line that starts with `;` (`;;;;`) after blanks, tabs or CRs
-    inline for (.{ "datalines;\nq\n;\n", "cards;\nq\n;\n", "lines;\nq\n;\n", "datalines4;\nq;\n;;;;\n", "cards4;\nr;s\n ;r;;;;\n;;;;\n" }) |d| {
+    // data lines end at the line that starts in column 1 with `;` (`;;;;`),
+    // then holds only blanks, tabs and a CR
+    inline for (.{ "datalines;\nq\n;\n", "cards;\nq\n;\n", "lines;\nq\n;\n", "datalines4;\nq;\n;;;;\n", "cards4;\nr;s\n ;r;;;\n;;;;\n" }) |d| {
         try t.expect(at("data a; input id $; " ++ d));
     }
-    try t.expect(at("data a; input id $; datalines;\r\nq\r\n \t;\r\n"));
-    try t.expect(at("data a; input id $; datalines;\nq\n\r;\n")); // a CR before the `;`
+    try t.expect(at("data a; input id $; datalines;\r\nq\r\n;\r\n"));
+    try t.expect(at("data a; input id $; cards4;\r\nq\r\n;;;; \t\r\n"));
     try t.expect(at("data a; input id $; datalines\t ;  \t\nq\n;")); // the last line with no LF
-    try t.expect(at("data a; input id $; cards4;\nq\n \t;;;;\n"));
+    // an ending line not in column 1: SAS reads `;;;;` only in columns 1 to 4
+    try t.expect(!at("data a; input id $; cards4;\nq\n \t;;;;\n"));
+    try t.expect(!at("data a; input id $; datalines4;\nq\n ;;;;\n"));
+    try t.expect(!at("data a; input id $; datalines4;\nq\n\r;;;;\n"));
+    try t.expect(!at("data a; input id $; datalines;\nq\n ;\n"));
+    try t.expect(!at("data a; input id $; datalines;\nq\n\r;\n"));
+    try t.expect(!at("data a; input id $; cards4;\na;;;;b\n;;;;\n")); // `;;;;` inside a line
+    // a data keyword outside a DATA step
+    try t.expect(!at("datalines;\nq\n;\n"));
+    try t.expect(!at("proc print; datalines;\nq\n;\n"));
+    try t.expect(!at("data a; x=1; run; datalines;\nq\n;\n"));
+    try t.expect(!at("data a; x=1; proc print; datalines;\nq\n;\n"));
+    try t.expect(!at("data a; x=1; quit; datalines;\nq\n;\n"));
+    try t.expect(!at("data a; input id $; datalines;\nq\n;\ndatalines;\nq\n;\n")); // the step ended with its data
     try t.expect(at("infile datalines; input id $;")); // not at a statement start
     try t.expect(at("data a; input id $; /* c */ datalines;\nq\n;\n")); // a comment before the keyword
     // inside data lines
@@ -8339,10 +8414,18 @@ test "%XPT2LOC (D-038): the one form" {
 
 
 test "%XPT2LOC (D-038): the quoting functions" {
-    inline for (.{ "str", "nrstr", "quote", "nrquote", "bquote", "nrbquote", "superq", "unquote", "qscan", "qsubstr", "qupcase", "qlowcase", "qleft", "qtrim", "qcmpres", "QSysFunc" }) |n| {
+    inline for (.{ "str", "nrstr", "quote", "nrquote", "bquote", "nrbquote", "superq", "unquote", "qscan", "qsubstr", "qupcase", "qlowcase", "qleft", "qtrim", "qcmpres", "QSysFunc", "qkscan", "qksubstr", "qkupcase", "qklowcase", "qkleft", "qktrim", "QKcmpres" }) |n| {
         try std.testing.expect(isQuotingName(n));
     }
-    inline for (.{ "scan", "sysfunc", "strip", "let", "nrstrx", "" }) |n| {
+    inline for (.{ "scan", "sysfunc", "strip", "let", "nrstrx", "kscan", "" }) |n| {
         try std.testing.expect(!isQuotingName(n));
     }
+    // the source text: a quoting name after a `%`, run or not, any case
+    try std.testing.expect(namesQuoting("/* %STR(;) */"));
+    try std.testing.expect(namesQuoting("x='%nrstr(a)';"));
+    try std.testing.expect(namesQuoting("%%str"));
+    try std.testing.expect(namesQuoting("a%qkscan"));
+    try std.testing.expect(!namesQuoting("%strip(a) str( %xpt2loc % str"));
+    try std.testing.expect(!namesQuoting("%"));
+    try std.testing.expect(!namesQuoting(""));
 }

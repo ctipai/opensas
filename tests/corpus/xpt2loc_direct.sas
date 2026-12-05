@@ -82,8 +82,8 @@ q
 %chk(after lines)
 data alpha; input id $; cards4;
 r;s
- ;r;;;;
-  ;;;;
+ ;r;;;
+;;;;
 %xpt2loc(filespec=tf)
 %first(after cards4 holding semicolons)
 %chk(after cards4)

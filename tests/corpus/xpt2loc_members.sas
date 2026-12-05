@@ -7,8 +7,8 @@
    an unquoted fileref. LIBREF= is WORK by default or an assigned libref,
    emptied first so that a former run's data sets cannot pass the check.
    An empty MEMLIST= reads no member and says nothing: the macro's $MEMWANT
-   step then writes only start=' ' (its implicit OUTPUT). A %STR blank is a
-   blank, as %QSUBSTR's quoted blank is to the macro's %TRIM; that call is
+   step then writes only start=' ' (its implicit OUTPUT). A STR (macro function) blank is a
+   blank, as the QSUBSTR macro function's quoted blank is to the macro's %TRIM; that call is
    the last, as no call runs after macro quoting (xpt2loc_members_blanks.sas
    has the other). A doubled
    double quote in a quoted name is one double quote in the string the macro

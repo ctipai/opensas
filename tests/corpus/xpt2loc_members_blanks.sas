@@ -1,5 +1,5 @@
-/* %XPT2LOC (D-038): MEMLIST= with %STR blanks around one name reads that
-   member alone, as %QSUBSTR's quoted blank is a blank to the macro's %TRIM.
+/* %XPT2LOC (D-038): MEMLIST= with STR (macro function) blanks around one name reads that
+   member alone, as the QSUBSTR macro function's quoted blank is a blank to the macro's %TRIM.
    The file (made-up data) is a version 5 library of ALPHA and BETA.
    expect-rc: 0 */
 filename tf "tests/corpus/includes/xpt_v5_two_members.xpt";
