@@ -184,6 +184,17 @@ pub const Library = struct {
     readonly_refs: []const []const u8 = &.{},
     /// The run's reporter, so `put` can emit the SAS read-only ERROR. Set by main.
     diags: ?*diag.Diagnostics = null,
+    /// Backing allocator for owned Dataset arenas (default: `oom.page`). Tests may
+    /// substitute a tracking/debug allocator to assert zero leaks and zero UAF.
+    ds_backing: std.mem.Allocator = oom.page,
+    /// When true, Library owns every Dataset in `sets`: `putInput` adopts already-owned
+    /// datasets (`owned_arena != null`) or deep-clones unowned ones into `ds_backing`,
+    /// and replacing, removing, or `deinit()` frees superseded datasets.
+    own_datasets: bool = false,
+    /// Pin depth while a step holds raw `*Dataset` cursors (e.g. an active DATA-step
+    /// SET driver when `hash.output(dataset: 'a')` replaces `a` mid-step).
+    pin_depth: usize = 0,
+    deferred_frees: std.ArrayList(*Dataset) = .empty,
 
     /// Next DATAn member name (see `datan`).
     pub fn nextDataN(self: *Library) ![]const u8 {
@@ -193,6 +204,81 @@ pub const Library = struct {
 
     pub fn init(arena: std.mem.Allocator) Library {
         return .{ .arena = arena, .names = .empty, .sets = .empty };
+    }
+
+    pub fn initOwned(arena: std.mem.Allocator, ds_backing: std.mem.Allocator) Library {
+        return .{ .arena = arena, .names = .empty, .sets = .empty, .ds_backing = ds_backing, .own_datasets = true };
+    }
+
+    pub fn deinit(self: *Library) void {
+        for (self.sets.items) |ds| ds.deinit();
+        self.sets = .empty;
+        self.names = .empty;
+        for (self.deferred_frees.items) |ds| ds.deinit();
+        self.deferred_frees = .empty;
+    }
+
+    pub fn beginPin(self: *Library) void {
+        self.pin_depth += 1;
+    }
+
+    pub fn endPin(self: *Library) void {
+        if (self.pin_depth > 0) self.pin_depth -= 1;
+        if (self.pin_depth == 0) self.flushDeferredFrees();
+    }
+
+    fn releaseDataset(self: *Library, ds: *Dataset) void {
+        if (ds.owned_arena == null) return;
+        if (self.pin_depth > 0 or dsfns.isOpen(ds)) {
+            self.deferred_frees.append(self.arena, ds) catch oom.unrecoverable();
+            return;
+        }
+        ds.deinit();
+    }
+
+    pub fn flushDeferredFrees(self: *Library) void {
+        if (self.pin_depth > 0) return;
+        var i: usize = 0;
+        while (i < self.deferred_frees.items.len) {
+            const ds = self.deferred_frees.items[i];
+            if (!dsfns.isOpen(ds)) {
+                _ = self.deferred_frees.swapRemove(i);
+                ds.deinit();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Remove the member at slot `idx`, releasing its owned storage if any.
+    pub fn removeAt(self: *Library, idx: usize) void {
+        _ = self.names.orderedRemove(idx);
+        const old = self.sets.orderedRemove(idx);
+        self.releaseDataset(old);
+    }
+
+    /// Remove the first member matching `name` (WORK-stripped, case-insensitive).
+    /// Returns true if a member was removed.
+    pub fn remove(self: *Library, name: []const u8) bool {
+        const s = stripWork(name);
+        if (self.slotOf(s) orelse self.scanSlot(s)) |i| {
+            self.removeAt(i);
+            return true;
+        }
+        return false;
+    }
+
+    /// Rename member `old` to `new` in place, duping the new name into both the
+    /// Library arena and the Dataset's own arena.
+    pub fn rename(self: *Library, old: []const u8, new: []const u8) Error!bool {
+        for (self.names.items, 0..) |n, i| if (std.ascii.eqlIgnoreCase(n, old)) {
+            const owned_name = try self.arena.dupe(u8, new);
+            try self.sets.items[i].setName(new);
+            self.names.items[i] = owned_name;
+            self.index.clearRetainingCapacity();
+            return true;
+        };
+        return false;
     }
 
     /// True if `name` is a two-level `libref.member` whose libref is read-only.
@@ -246,60 +332,40 @@ pub const Library = struct {
     /// INPUTS (legal read access) via `putInput`, which skips the guard.
     pub fn put(self: *Library, name: []const u8, ds: *Dataset) Error!void {
         if (self.readonlyOut(name)) return self.failReadonly(name);
+        // Refresh &SYSLAST/&SYSNOBS BEFORE `putInput` takes ownership of `ds` or
+        // frees any replaced member (whose `.name` may alias `name`), so an OOM
+        // never splits ownership between the caller's errdefer and `self.sets`.
+        const syslast = try qualifiedUpper(self.arena, name);
+        const sysnobs = try std.fmt.allocPrint(self.arena, "{d}", .{ds.rowCount()});
+        try self.setMacroVar("syslast", syslast);
+        try self.setMacroVar("sysnobs", sysnobs);
         try self.putInput(name, ds);
-        // BUG-syslastrefresh: a member was just CREATED or REPLACED — refresh
-        // &SYSLAST/&SYSNOBS. This is the one place to do it: every producer
-        // routes here (272 call sites — the DATA-step output, all 151 proc.zig
-        // OUT= writes, PROC SORT, SQL CREATE TABLE, IMPORT), so there is no
-        // per-PROC rule to get wrong and no sibling producer to miss.
-        //
-        // It is deliberately NOT in putInput, which is the other half of the
-        // split: putInput also serves the disk loader's read-only INPUT preload
-        // (main.zig, GH#15), and merely READING a data set in must not make it
-        // "the most recently created". Same reason this sits AFTER the readonly
-        // guard rather than before it — a write that FAILS creates nothing, so
-        // it must not advance the pair.
-        //
-        // `data _null_;` needs no special case and gets none: main.zig already
-        // skips the commit for it, so it never reaches here and the pair stays
-        // put — which is the correct SAS behaviour for a step that creates
-        // nothing, not an oversight.
-        //
-        // main.zig's existing drain of `macro_vars` into the macro session runs
-        // at the end of each step flush, so a `%put` immediately after `run;`
-        // already sees these — verified against the code rather than assumed,
-        // and it is the same channel &SYSERR/&SYSCC already refresh through.
-        //
-        // &SYSNOBS is tied to the CREATED data set here, and the volume
-        // CONTRADICTS ITSELF on that point, so this is a choice and not a
-        // reading: the dictionary entry (printed p.272) says "the number of
-        // observations that exist in the last data set that was CLOSED by the
-        // previous procedure or DATA step", while the summary table (printed
-        // p.32) says "the last data set CREATED by a procedure or DATA step".
-        // Created is the half a create choke point can serve, it is what the
-        // clinical `%if &sysnobs = 0` guard means, and "closed" would also count
-        // data sets a step only READ. Recorded so nobody mistakes it for settled.
-        // The doc's `-1` sentinel ("If the number of observations … was not
-        // calculated") never applies to us — rowCount() is always known.
-        try self.setMacroVar("syslast", try qualifiedUpper(self.arena, name));
-        try self.setMacroVar("sysnobs", try std.fmt.allocPrint(self.arena, "{d}", .{ds.rowCount()}));
     }
 
-    pub fn putInput(self: *Library, name: []const u8, ds: *Dataset) Error!void {
+    pub fn putInput(self: *Library, name: []const u8, ds_in: *Dataset) Error!void {
+        const ds = if (self.own_datasets and ds_in.owned_arena == null)
+            try Dataset.cloneOwned(self.ds_backing, ds_in)
+        else
+            ds_in;
+        errdefer if (ds != ds_in) ds.deinit();
         // Replace an existing member: `data x; … data x; …` re-creates x, and
         // MODIFY commits the edited master back over itself. Without this, put
         // appended a duplicate and find (first match) kept returning the stale one.
-        if (self.slotOf(stripWork(name))) |i| {
+        if (self.slotOf(stripWork(name)) orelse self.scanSlot(stripWork(name))) |i| {
+            const old = self.sets.items[i];
             self.sets.items[i] = ds;
+            if (old != ds and old.owned_arena != ds.owned_arena) self.releaseDataset(old);
             return;
         }
         // Index miss → a genuinely new member: append and index it (O(1) create).
-        // ponytail: an in-place PROC DATASETS rename that hid an existing name from
-        // the index could, if that exact name is then re-created, leave a shadowed
-        // duplicate — closed by routing the proc.zig rename through a Library method.
+        // Allocate everything BEFORE mutating `names`/`sets` so an OOM leaves
+        // `self` untouched and ownership cleanly with the caller.
         const key = try std.ascii.allocLowerString(self.arena, stripWork(name));
-        try self.names.append(self.arena, try self.arena.dupe(u8, name));
-        try self.sets.append(self.arena, ds);
+        const owned_name = try self.arena.dupe(u8, name);
+        try self.names.ensureUnusedCapacity(self.arena, 1);
+        try self.sets.ensureUnusedCapacity(self.arena, 1);
+        self.names.appendAssumeCapacity(owned_name);
+        self.sets.appendAssumeCapacity(ds);
         self.index.put(self.arena, key, self.sets.items.len - 1) catch {};
     }
 
@@ -961,7 +1027,7 @@ pub const Executor = struct {
 
     /// Execute one DATA step, filling `out` with its observations.
     fn hashArena(self: *Executor) std.mem.Allocator {
-        if (self.hash_arena == null) self.hash_arena = std.heap.ArenaAllocator.init(oom.page);
+        if (self.hash_arena == null) self.hash_arena = std.heap.ArenaAllocator.init(self.lib.ds_backing);
         return self.hash_arena.?.allocator();
     }
 
@@ -974,6 +1040,8 @@ pub const Executor = struct {
     }
 
     pub fn run(self: *Executor, program: ast.Program, out: *Dataset) Error!void {
+        self.lib.beginPin();
+        defer self.lib.endPin();
         self.cur_out = out;
         self.lib.var_labels.clearRetainingCapacity(); // labels are per-step (like self.formats)
         // BUG-declaredobjnamevalue: register this step's component-object names
@@ -1359,8 +1427,8 @@ pub const Executor = struct {
         // scratch (double buffer — nothing accumulates), lag/RNG state lives in
         // ev.state_arena, hash entries dupe into the run arena at add/replace.
         var scratch: [2]std.heap.ArenaAllocator = .{
-            std.heap.ArenaAllocator.init(oom.page),
-            std.heap.ArenaAllocator.init(oom.page),
+            std.heap.ArenaAllocator.init(self.lib.ds_backing),
+            std.heap.ArenaAllocator.init(self.lib.ds_backing),
         };
         defer for (&scratch) |*s| s.deinit();
         var cur: usize = 0;
@@ -6323,7 +6391,7 @@ pub const Executor = struct {
             // it already ran above, so there is nothing to defer. Queueing the
             // blank would make the drain lex an empty program.
             if (std.mem.trim(u8, gen, " \t\r\n").len == 0) return;
-            try self.lib.execute_queue.append(self.arena, try self.arena.dupe(u8, gen));
+            try self.lib.execute_queue.append(self.lib.arena, try self.lib.arena.dupe(u8, gen));
             return;
         }
         // ── SCL / utility CALL routines that update their argument variables ──
@@ -7971,8 +8039,14 @@ pub const Executor = struct {
         }
         hashSortEntries(h); // ordered: hash writes rows in key order (BUG-hashordered)
         if (h.ordered != .none) try self.hashReindex(h); // sort moved slots (PERF-hashscan)
-        const ds = try self.arena.create(Dataset);
-        ds.* = Dataset.init(self.arena, dsname);
+        const ds = if (self.lib.own_datasets)
+            try Dataset.createOwned(self.lib.ds_backing, dsname)
+        else blk: {
+            const d = try self.arena.create(Dataset);
+            d.* = Dataset.init(self.arena, dsname);
+            break :blk d;
+        };
+        errdefer ds.deinit();
         const first = if (h.entries.items.len > 0) h.entries.items[0] else null;
         // SAS .output() writes ONLY the DEFINEDATA variables; a key is written only
         // when it is also defined as data (BUG-hashoutputkeys) — keys are not dumped
@@ -7996,7 +8070,10 @@ pub const Executor = struct {
             // watching the diagnostic count across the call.
             const nd = self.diags.count();
             try io.applyDatasetOptions(self.arena, ds, toks, self.diags, false); // OUTPUT: DKROCOND=WARN
-            if (self.diags.count() != nd) return 1;
+            if (self.diags.count() != nd) {
+                ds.deinit();
+                return 1;
+            }
         }
         try self.lib.put(dsname, ds);
         return 0;
