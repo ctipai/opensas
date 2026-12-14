@@ -1665,11 +1665,11 @@ pub fn applyLabelSidecar(a: std.mem.Allocator, ds: *Dataset, bytes: []const u8) 
         const f = try parseCsvLine(a, line, ',');
         if (f.items.len < 2) continue;
         if (std.mem.eql(u8, f.items[0], "*")) { // F8: dataset-level label record
-            if (f.items[1].len > 0) ds.label = f.items[1];
+            if (f.items[1].len > 0) ds.label = try ds.arena.dupe(u8, f.items[1]);
             continue;
         }
         if (std.mem.eql(u8, f.items[0], "*type")) { // STAT-DATASET-001: data set TYPE=
-            if (f.items[1].len > 0) ds.ds_type = f.items[1];
+            if (f.items[1].len > 0) ds.ds_type = try ds.arena.dupe(u8, f.items[1]);
             continue;
         }
         if (f.items[1].len > 0) ds.setLabel(f.items[0], f.items[1]);
@@ -2334,7 +2334,7 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
                 try diags.report(.err, 0, "Invalid value for the TYPE= data set option; a data set type name is required.", .{});
                 return;
             }
-            ds.ds_type = try std.ascii.allocUpperString(a, opt_toks[i].text);
+            ds.ds_type = try std.ascii.allocUpperString(ds.arena, opt_toks[i].text);
             i += 1;
         } else if (eqiTok(key, "label")) {
             // GAP-sysinfometa: LABEL='text' on an OUTPUT data set is the data
@@ -2350,7 +2350,7 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
             }
             if (!input) {
                 const txt = std.mem.trimEnd(u8, opt_toks[i].text, " ");
-                ds.label = if (txt.len == 0) null else try a.dupe(u8, txt);
+                ds.label = if (txt.len == 0) null else try ds.arena.dupe(u8, txt);
             }
             i += 1;
         } else {
@@ -2483,7 +2483,7 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
         // for `Oxygen=OXYGEN` (SAS 9.4 runs) — while an INPUT `rename=` (and
         // PROC DATASETS RENAME, proc.zig) stores the new spelling.
         if (!input and std.ascii.eqlIgnoreCase(o, n)) continue;
-        ds.columns.items[ci].name = try a.dupe(u8, n);
+        ds.columns.items[ci].name = try ds.arena.dupe(u8, n);
     }
 }
 
@@ -2567,7 +2567,7 @@ fn applyWhere(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, r
         // WHERE-context truthiness (Language Reference: Concepts p.216): a bare char var means
         // non-blank — whereTruthy, NOT the IF rule (BUG-wherebarechar).
         if ((try ev.eval(cond)).whereTruthy()) {
-            try kept.append(a, row);
+            try kept.append(ds.arena, row);
             if (obs_out) |t| try kept_obs.append(a, if (t.*) |l| l[ri] else ri + 1);
         }
     }
@@ -2669,12 +2669,12 @@ fn filterColumns(a: std.mem.Allocator, ds: *Dataset, mask: []const bool) !void {
     for (mask, 0..) |m, ci| if (m) try kept.append(a, ci);
 
     for (ds.rows.items, 0..) |row, r| {
-        const nr = try a.alloc(Value, kept.items.len);
+        const nr = try ds.arena.alloc(Value, kept.items.len);
         for (kept.items, 0..) |ci, k| nr[k] = row[ci];
         ds.rows.items[r] = nr;
     }
     var cols: std.ArrayList(@TypeOf(ds.columns.items[0])) = .empty;
-    for (kept.items) |ci| try cols.append(a, ds.columns.items[ci]);
+    for (kept.items) |ci| try cols.append(ds.arena, ds.columns.items[ci]);
     ds.columns = cols;
 }
 

@@ -387,6 +387,18 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
     // the sorted result is skipped (F5).
     const out_null = out_name != null and eqi(out_name.?, "_null_");
     const target = if (out_name != null and !eqi(out_name.?, src.name)) blk: {
+        if (lib.own_datasets and !out_null) {
+            const o = try Dataset.createOwned(lib.ds_backing, out_name.?);
+            errdefer o.deinit();
+            o.sortseq_linguistic = src.sortseq_linguistic;
+            if (src.ds_type) |dt| o.ds_type = try o.arena.dupe(u8, dt);
+            if (src.label) |l| o.label = try o.arena.dupe(u8, l);
+            for (src.columns.items) |c| _ = try o.addColumnLike(c.name, c);
+            try o.rows.ensureTotalCapacity(o.arena, src.rows.items.len);
+            for (src.rows.items) |r| try o.appendRow(r);
+            try lib.put(out_name.?, o);
+            break :blk o;
+        }
         const o = try arena.create(Dataset);
         o.* = Dataset.init(arena, out_name.?);
         o.sortseq_linguistic = src.sortseq_linguistic;
@@ -397,7 +409,17 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
         if (!out_null) try lib.put(out_name.?, o);
         break :blk o;
     } else blk: {
-        if (src != raw) try lib.put(raw.name, src); // filtered copy → persist in place
+        if (src != raw) {
+            if (lib.own_datasets) {
+                const owned = try Dataset.cloneOwned(lib.ds_backing, src);
+                errdefer owned.deinit();
+                try owned.setName(raw.name);
+                owned.from_disk_ro = false;
+                try lib.put(raw.name, owned);
+                break :blk owned;
+            }
+            try lib.put(raw.name, src); // filtered copy → persist in place
+        }
         break :blk src;
     };
 
@@ -541,10 +563,20 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
         // (0 obs, full schema) whenever NODUP*/DUPOUT= is given — a 1-obs input
         // has no possible dups but the dataset must still exist.
         if (dupout_name) |dn| {
-            const d = try arena.create(Dataset);
-            d.* = Dataset.init(arena, dn);
-            for (target.columns.items) |c| try d.columns.append(arena, c); // full struct: keep format/informat/label
-            try d.rows.appendSlice(arena, dups.items);
+            const d = if (lib.own_datasets) blk: {
+                const owned = try Dataset.createOwned(lib.ds_backing, dn);
+                errdefer owned.deinit();
+                for (target.columns.items) |c| _ = try owned.addColumnLike(c.name, c);
+                try owned.rows.ensureTotalCapacity(owned.arena, dups.items.len);
+                for (dups.items) |r| try owned.appendRow(r);
+                break :blk owned;
+            } else blk: {
+                const unowned = try arena.create(Dataset);
+                unowned.* = Dataset.init(arena, dn);
+                for (target.columns.items) |c| try unowned.columns.append(arena, c); // full struct: keep format/informat/label
+                try unowned.rows.appendSlice(arena, dups.items);
+                break :blk unowned;
+            };
             try lib.put(dn, d);
             // dupout=X(keep=/drop=/rename=) — same option path as out= (F4).
             try applyOutOptions(arena, d, toks, diags, "dupout");
@@ -553,8 +585,8 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
 
     // CONTENTS OUT= reports the sort (SORTED, SORTEDBY, NODUPKEY, NODUPREC).
     {
-        const sk = try arena.alloc(@import("dataset.zig").SortedKey, keys.items.len);
-        for (keys.items, sk) |k, *d| d.* = .{ .name = target.columns.items[k.idx].name, .desc = k.desc };
+        const sk = try target.arena.alloc(@import("dataset.zig").SortedKey, keys.items.len);
+        for (keys.items, sk) |k, *d| d.* = .{ .name = try target.arena.dupe(u8, target.columns.items[k.idx].name), .desc = k.desc };
         target.sorted_by = sk;
         target.sorted_nodupkey = nodupkey;
         target.sorted_noduprec = noduprec;
@@ -6878,12 +6910,7 @@ fn contentsRow(arena: std.mem.Allocator, out: *std.ArrayList(u8), cells: [7][]co
 /// Rename a library member in place (CHANGE old=new; / RENAME at member level):
 /// the same Dataset keeps its slot under the new name; the old name disappears.
 fn dsRename(lib: *Library, old: []const u8, new: []const u8) bool {
-    for (lib.names.items, 0..) |n, i| if (eqi(n, old)) {
-        lib.names.items[i] = new; // token text is program-arena-lived
-        lib.sets.items[i].name = new;
-        return true;
-    };
-    return false;
+    return lib.rename(old, new) catch oom.unrecoverable();
 }
 
 /// Drop a library member (DELETE ds …;). Returns false if it wasn't present.
@@ -6932,8 +6959,7 @@ fn dsKill(arena: std.mem.Allocator, lib: *Library, libname: ?[]const u8) void {
         else
             dot != null and eqi(nm[0..dot.?], libname.?);
         if (hit) {
-            _ = lib.names.orderedRemove(i);
-            _ = lib.sets.orderedRemove(i);
+            lib.removeAt(i);
         } else i += 1;
     }
     // KILL sweeps the on-disk members of a directory libname too
@@ -6950,8 +6976,7 @@ fn dsDelete(arena: std.mem.Allocator, lib: *Library, name: []const u8) bool {
     const q = stripWorkPrefix(name);
     var found = false;
     for (lib.names.items, 0..) |n, i| if (eqi(stripWorkPrefix(n), q)) {
-        _ = lib.names.orderedRemove(i);
-        _ = lib.sets.orderedRemove(i);
+        lib.removeAt(i);
         found = true;
         break;
     };
@@ -6982,8 +7007,7 @@ fn dsDeletePrefix(arena: std.mem.Allocator, lib: *Library, pfx: []const u8) usiz
     var i: usize = 0;
     while (i < lib.names.items.len) {
         if (std.ascii.startsWithIgnoreCase(stripWorkPrefix(lib.names.items[i]), q)) {
-            _ = lib.names.orderedRemove(i);
-            _ = lib.sets.orderedRemove(i);
+            lib.removeAt(i);
             removed += 1;
         } else i += 1;
     }
@@ -7101,7 +7125,7 @@ pub fn runDelete(cx: ProcCtx, toks: []const Token) diag.Error!void {
 
 /// Rename a column in place (MODIFY ds; RENAME oldvar=newvar;).
 fn colRename(ds: *Dataset, old: []const u8, new: []const u8) void {
-    if (ds.indexOf(old)) |idx| ds.columns.items[idx].name = new;
+    if (ds.indexOf(old)) |idx| ds.columns.items[idx].name = ds.arena.dupe(u8, new) catch oom.unrecoverable();
 }
 
 /// APPEND's BASE=: the existing member, or — when it doesn't exist — a fresh
@@ -7110,11 +7134,17 @@ fn colRename(ds: *Dataset, old: []const u8, new: []const u8) void {
 /// (BUG-datasetschange F3). Column attributes ride along via addColumnLike.
 fn appendTarget(cx: ProcCtx, bn: []const u8, data: *const Dataset) diag.Error!*Dataset {
     if (cx.lib.find(bn)) |b| return b;
-    const fresh = try cx.arena.create(Dataset);
-    fresh.* = Dataset.init(cx.arena, bn);
+    const fresh = if (cx.lib.own_datasets)
+        try Dataset.createOwned(cx.lib.ds_backing, bn)
+    else blk: {
+        const f = try cx.arena.create(Dataset);
+        f.* = Dataset.init(cx.arena, bn);
+        break :blk f;
+    };
+    errdefer fresh.deinit();
     for (data.columns.items) |c| _ = try fresh.addColumnLike(c.name, c);
-    fresh.label = data.label; // GAP-sysinfometa: SAS 9.4 copies the data set label and type to a new BASE=
-    fresh.ds_type = data.ds_type;
+    if (data.label) |l| fresh.label = try fresh.arena.dupe(u8, l); // GAP-sysinfometa: SAS 9.4 copies the data set label and type to a new BASE=
+    if (data.ds_type) |dt| fresh.ds_type = try fresh.arena.dupe(u8, dt);
     return fresh;
 }
 
@@ -7188,8 +7218,8 @@ fn appendRows(cx: ProcCtx, proc: []const u8, bn: []const u8, base: *Dataset, dat
     // BASE is mutated in place like PROC SORT's no-OUT= target — guard the
     // read-only libref BEFORE touching rows (GH#15 pattern, main.zig runSort).
     if (lib.readonlyOut(bn)) return lib.failReadonly(bn);
+    const row = try arena.alloc(Value, base.columns.items.len);
     for (data.rows.items) |dr| {
-        const row = try arena.alloc(Value, base.columns.items.len);
         for (base.columns.items, 0..) |bc, k| {
             var v: Value = if (map[k] != null and compat[k]) dr[map[k].?] else if (bc.type == .char) .{ .str = "" } else Value.missing;
             // The BASE= declared length prevails AT THE STORE (doc p.595):
@@ -7211,17 +7241,21 @@ fn appendRows(cx: ProcCtx, proc: []const u8, bn: []const u8, base: *Dataset, dat
             }
             row[k] = v;
         }
-        try base.rows.append(base.arena, row);
+        try base.appendRow(row);
     }
-    // Re-install BASE as a FRESH object: the end-of-run writer skips a
-    // disk-loaded input by pointer identity, so re-saving under the same
-    // pointer would silently drop the appended rows on reload.
-    const saved = try arena.create(Dataset);
-    saved.* = base.*;
-    saved.sorted_by = null; // SAS 9.4 run: an appended-to member is no longer marked sorted
-    saved.sorted_nodupkey = false;
-    saved.sorted_noduprec = false;
-    try lib.put(bn, saved);
+    base.sorted_by = null; // SAS 9.4 run: an appended-to member is no longer marked sorted
+    base.sorted_nodupkey = false;
+    base.sorted_noduprec = false;
+    base.from_disk_ro = false;
+    if (lib.own_datasets) {
+        try lib.put(bn, base);
+    } else {
+        // Re-install BASE as a FRESH object: legacy tests check pointer identity
+        // against loaded_ro.
+        const saved = try arena.create(Dataset);
+        saved.* = base.*;
+        try lib.put(bn, saved);
+    }
 }
 
 /// Documented SAS 9.4 PROC APPEND options opensas does NOT implement — the
@@ -7438,7 +7472,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                 // `modify d (label='…')` — set the dataset label (BUG-datasetsstrip)
                 for (stmt[2..], 2..) |tk, k| {
                     if (tkKw(tk, "label") and k + 2 < stmt.len and stmt[k + 1].tag == .eq and stmt[k + 2].tag == .string) {
-                        cur.?.label = try arena.dupe(u8, stmt[k + 2].text);
+                        cur.?.label = try cur.?.arena.dupe(u8, stmt[k + 2].text);
                         break;
                     }
                 }
@@ -7572,7 +7606,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                     } else continue;
                     break;
                 }
-                const spec: ?[]const u8 = if (fs < stmt.len) try namedWd(arena, try joinFmt(arena, stmt[fs..])) else null;
+                const spec: ?[]const u8 = if (fs < stmt.len) try ds.arena.dupe(u8, try namedWd(arena, try joinFmt(arena, stmt[fs..]))) else null;
                 var k: usize = 1;
                 while (k < fs) : (k += 1) {
                     if (stmt[k].tag != .name) continue;
@@ -7620,7 +7654,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                     } else continue;
                     break;
                 }
-                const spec: ?[]const u8 = if (fs < stmt.len) try namedWd(arena, try joinFmt(arena, stmt[fs..])) else null;
+                const spec: ?[]const u8 = if (fs < stmt.len) try ds.arena.dupe(u8, try namedWd(arena, try joinFmt(arena, stmt[fs..]))) else null;
                 var k: usize = 1;
                 while (k < fs) : (k += 1) {
                     if (stmt[k].tag != .name) continue;
@@ -7750,7 +7784,7 @@ fn applyAttrib(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token, diag
         const val = toks[k + 2 .. @min(e, toks.len)];
         if (eqi(opt, "format")) {
             // (namedWd: SAS 9.4 stores ATTRIB FORMAT=6.1 / INFORMAT=8.2 as F6.1 / F8.2 here too)
-            const spec: ?[]const u8 = if (val.len == 0) null else try namedWd(arena, try joinFmt(arena, val));
+            const spec: ?[]const u8 = if (val.len == 0) null else try ds.arena.dupe(u8, try namedWd(arena, try joinFmt(arena, val)));
             if (all) {
                 for (ds.columns.items) |*c| c.format = spec;
             } else for (targets) |tk| if (tk.tag == .name) {
@@ -7782,7 +7816,7 @@ fn applyAttrib(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token, diag
             // NOTE-fmtnumoncharcoerce guard) — a stored informat is descriptor
             // metadata, it never re-renders a stored value, so a mismatched one
             // cannot silently coerce a later print to '.'.
-            const spec: ?[]const u8 = if (val.len == 0) null else try namedWd(arena, try joinFmt(arena, val));
+            const spec: ?[]const u8 = if (val.len == 0) null else try ds.arena.dupe(u8, try namedWd(arena, try joinFmt(arena, val)));
             if (all) {
                 for (ds.columns.items) |*c| c.informat = spec;
             } else for (targets) |tk| if (tk.tag == .name) {
@@ -7790,7 +7824,8 @@ fn applyAttrib(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token, diag
             };
         } else if (eqi(opt, "label") and val.len >= 1 and val[0].tag == .string) {
             if (all) {
-                for (ds.columns.items) |*c| c.label = val[0].text;
+                const lbl = try ds.arena.dupe(u8, val[0].text);
+                for (ds.columns.items) |*c| c.label = lbl;
             } else for (targets) |tk| if (tk.tag == .name) ds.setLabel(tk.text, val[0].text);
         } else if (eqi(opt, "length")) {
             // D-002: LENGTH= is NOT one of the three options ATTRIB accepts inside

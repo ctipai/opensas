@@ -50,6 +50,23 @@ pub fn bind(lib: *Library) void {
     bound = lib;
 }
 
+/// Clear open SCL handles and unbind the Library at the end of a run before
+/// `lib.deinit()` frees owned datasets.
+pub fn unbind() void {
+    opens = .empty;
+    bound = null;
+}
+
+/// True when any live (unclosed) SCL `OPEN()` handle references `ds` (either
+/// directly or via a TYPE= shallow copy that shares `ds.uid`). Library defers
+/// freeing replaced/deleted datasets while an open handle still points at them.
+pub fn isOpen(ds: *const Dataset) bool {
+    for (opens.items) |o| {
+        if (o.open and (o.ds == ds or (ds.uid != 0 and o.ds.uid == ds.uid))) return true;
+    }
+    return false;
+}
+
 /// A `libname NAME "dir"` declaration, as bound by the CLI (BUG-existdisk):
 /// EXIST must see members that live on disk in a libref dir even when nothing
 /// preloaded them into memory — a member named only inside macro text is
@@ -291,6 +308,7 @@ pub fn close(dsid: f64) f64 {
     const o = entry(dsid) orelse return -1;
     o.open = false;
     o.row = null;
+    if (bound) |lib| lib.flushDeferredFrees();
     return 0;
 }
 

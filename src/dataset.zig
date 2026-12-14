@@ -16,8 +16,22 @@
 //! type — one `Dataset` is one table.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const oom = @import("oom.zig");
 const Value = @import("value.zig").Value;
 const VarType = @import("pdv.zig").VarType;
+
+var g_next_uid_wasm: u64 = 1;
+var g_next_uid_atomic: std.atomic.Value(u64) = .init(1);
+
+fn nextUid() u64 {
+    if (builtin.target.cpu.arch.isWasm()) {
+        const id = g_next_uid_wasm;
+        g_next_uid_wasm += 1;
+        return id;
+    }
+    return g_next_uid_atomic.fetchAdd(1, .monotonic);
+}
 
 /// `format` is the display format a `format` statement attached to this
 /// variable (null = default rendering); PROC PRINT applies it. Optional +
@@ -28,6 +42,18 @@ pub const SortedKey = struct { name: []const u8, desc: bool };
 
 pub const Dataset = struct {
     arena: std.mem.Allocator,
+    /// When non-null, this Dataset owns a private ArenaAllocator holding its
+    /// schema, rows, cell strings, and metadata. `deinit()` frees the entire
+    /// arena in one shot. Null for externally-owned datasets (e.g. unit-test
+    /// arenas or temporary shallow views), in which case `deinit()` is a no-op.
+    owned_arena: ?*std.heap.ArenaAllocator = null,
+    /// Monotonic identity for ABA-safe tracking in external tables (SQL
+    /// constraints, SCL open handles) once freed dataset addresses are reused.
+    uid: u64 = 0,
+    /// True when preloaded from disk as an unmodified read-only input; cleared
+    /// on in-place mutation so end-of-run persistence writes mutated members
+    /// without relying on a stale pointer table.
+    from_disk_ro: bool = false,
     name: []const u8,
     columns: std.ArrayList(Column),
     rows: std.ArrayList([]const Value),
@@ -47,7 +73,67 @@ pub const Dataset = struct {
     sorted_noduprec: bool = false,
 
     pub fn init(arena: std.mem.Allocator, name: []const u8) Dataset {
-        return .{ .arena = arena, .name = name, .columns = .empty, .rows = .empty };
+        return .{ .arena = arena, .uid = nextUid(), .name = name, .columns = .empty, .rows = .empty };
+    }
+
+    /// Allocate a self-contained Dataset backed by its own ArenaAllocator on
+    /// `backing`. Everything written via `ds.arena` (columns, rows, char bytes,
+    /// metadata) is released in full when `ds.deinit()` runs.
+    pub fn createOwned(backing: std.mem.Allocator, name: []const u8) !*Dataset {
+        const ar = try backing.create(std.heap.ArenaAllocator);
+        ar.* = std.heap.ArenaAllocator.init(backing);
+        errdefer {
+            ar.deinit();
+            backing.destroy(ar);
+        }
+        const a = ar.allocator();
+        const ds = try a.create(Dataset);
+        ds.* = .{
+            .arena = a,
+            .owned_arena = ar,
+            .uid = nextUid(),
+            .name = try a.dupe(u8, name),
+            .columns = .empty,
+            .rows = .empty,
+        };
+        return ds;
+    }
+
+    /// Deep-copy `src` (schema, rows, char bytes, and all metadata) into a
+    /// freshly owned Dataset backed by `backing`.
+    pub fn cloneOwned(backing: std.mem.Allocator, src: *const Dataset) !*Dataset {
+        const ds = try createOwned(backing, src.name);
+        errdefer ds.deinit();
+        ds.from_disk_ro = src.from_disk_ro;
+        ds.sortseq_linguistic = src.sortseq_linguistic;
+        ds.sorted_nodupkey = src.sorted_nodupkey;
+        ds.sorted_noduprec = src.sorted_noduprec;
+        if (src.label) |l| ds.label = try ds.arena.dupe(u8, l);
+        if (src.ds_type) |dt| ds.ds_type = try ds.arena.dupe(u8, dt);
+        if (src.sorted_by) |sb| {
+            const sk = try ds.arena.alloc(SortedKey, sb.len);
+            for (sb, sk) |s, *d| d.* = .{ .name = try ds.arena.dupe(u8, s.name), .desc = s.desc };
+            ds.sorted_by = sk;
+        }
+        for (src.columns.items) |c| _ = try ds.addColumnLike(c.name, c);
+        try ds.rows.ensureTotalCapacity(ds.arena, src.rows.items.len);
+        for (src.rows.items) |r| try ds.appendRow(r);
+        return ds;
+    }
+
+    /// Release this Dataset's private arena if it owns one. Safe no-op for
+    /// externally-owned datasets. The Dataset pointer itself lives inside its
+    /// owned arena and must not be dereferenced after `deinit()`.
+    pub fn deinit(self: *Dataset) void {
+        const ar = self.owned_arena orelse return;
+        const backing = ar.child_allocator;
+        ar.deinit();
+        backing.destroy(ar);
+    }
+
+    /// Rename this dataset, duping `name` into its own arena.
+    pub fn setName(self: *Dataset, name: []const u8) !void {
+        self.name = try self.arena.dupe(u8, name);
     }
 
     /// Append a column to the schema (order = column order). Returns its index.
@@ -63,26 +149,26 @@ pub const Dataset = struct {
     /// the copy (GH#49). Returns its index.
     pub fn addColumnLike(self: *Dataset, name: []const u8, src: Column) !usize {
         const idx = try self.addColumn(name, src.type);
-        self.columns.items[idx].format = src.format;
-        self.columns.items[idx].informat = src.informat;
-        self.columns.items[idx].label = src.label;
+        self.columns.items[idx].format = if (src.format) |f| try self.arena.dupe(u8, f) else null;
+        self.columns.items[idx].informat = if (src.informat) |inf| try self.arena.dupe(u8, inf) else null;
+        self.columns.items[idx].label = if (src.label) |l| try self.arena.dupe(u8, l) else null;
         self.columns.items[idx].len = src.len;
         return idx;
     }
 
     /// Attach a display `format` to a column by name (no-op if absent).
     pub fn setFormat(self: *Dataset, name: []const u8, fmt: []const u8) void {
-        if (self.indexOf(name)) |i| self.columns.items[i].format = fmt;
+        if (self.indexOf(name)) |i| self.columns.items[i].format = self.arena.dupe(u8, fmt) catch oom.unrecoverable();
     }
 
     /// Attach a read `informat` to a column by name (no-op if absent).
     pub fn setInformat(self: *Dataset, name: []const u8, inf: []const u8) void {
-        if (self.indexOf(name)) |i| self.columns.items[i].informat = inf;
+        if (self.indexOf(name)) |i| self.columns.items[i].informat = self.arena.dupe(u8, inf) catch oom.unrecoverable();
     }
 
     /// Attach a variable `label` to a column by name (no-op if absent).
     pub fn setLabel(self: *Dataset, name: []const u8, label: []const u8) void {
-        if (self.indexOf(name)) |i| self.columns.items[i].label = label;
+        if (self.indexOf(name)) |i| self.columns.items[i].label = self.arena.dupe(u8, label) catch oom.unrecoverable();
     }
 
     /// Record a char column's declared length (LENGTH statement) by name.
